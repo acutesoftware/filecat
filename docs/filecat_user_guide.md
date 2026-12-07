@@ -25,7 +25,7 @@ Relative paths start at the JSON file's directory. Recursion and group visibilit
 
 ## Classify and search
 
-The default classifier assigns one category per file from `photos`, `screenshots`, `medical`, `docs`, and `misc`, plus descriptive tags when the content supports them. Search and the `u_file_tags` view include both the category and descriptive tags. The wildcard `*` lets the classifier handle any extension, including extensionless files. For JPEG, PNG, and WebP files, FileCat sends Ollama an in-memory preview capped at 1,024 pixels on the longest side to limit context usage. Originals stay untouched. For non-image files it sends the name, size, and up to 2 KiB of UTF-8 text when available. Binary documents such as PDFs and Office files are classified from metadata. FileCat does not extract their text or run OCR.
+The default classifier assigns one category per file from `photos`, `screenshots`, `medical`, `docs`, and `misc`, plus descriptive tags when the content supports them. Search and the `u_file_tags` view include both the category and descriptive tags. The wildcard `*` lets the classifier handle any extension, including extensionless files. FileCat sends resized previews for images it can decode. Originals stay untouched. For non-image files it sends the name, size, and up to 2 KiB of UTF-8 text when available. Binary documents such as PDFs and Office files are classified from metadata. FileCat does not extract their text or run OCR.
 
 For a new category, add the name under `tags`, add the same value to the enum at `classifiers[0].output_schema.properties.category.enum`, and describe the category in `file_category`'s prompt. Increment that classifier's `version`, then run `configure` and `run`. You can also add a specialist classifier with `required_tags` to run additional work on matching files. Use `file_types` to limit a classifier to `image`, `file` (extensionless), an extension such as `pdf`, or `*`. An initial tagger for an exact type takes precedence over the wildcard initial tagger.
 
@@ -33,11 +33,26 @@ For a new category, add the name under `tags`, add the same value to the enum at
 .\RUN.BAT search --tag screenshots
 .\RUN.BAT search --tag docs --tag reviewed
 .\RUN.BAT outputs --classifier file_category
+.\RUN.BAT outputs --classifier image_description
+.\RUN.BAT outputs --classifier HAS_TEXT
 .\RUN.BAT tag add "D:\Data\Inbox\notes.txt" reviewed
 .\RUN.BAT runs
 ```
 
-Repeated `--tag` filters require all listed tags. `search` with no filters lists all present files. A manual `exclude` suppresses a tag; `clear` removes the manual override. For SQL queries in an SQLite client, use `effective_file_tag` and `current_classifier_output` for active results.
+Repeated `--tag` filters require all listed tags. `search` with no filters lists all present files. The `image_description` classifier stores a short description of the visible content separately from the category and tags. It uses the vision model selected for the run. A manual `exclude` suppresses a tag; `clear` removes the manual override. For SQL queries in an SQLite client, use `effective_file_tag` and `current_classifier_output` for active results.
+
+## Image sizes, text detection, and thumbnails
+
+Set `IMAGE_SIZE_INITIAL` (default `1024x1024`), `IMAGE_SIZE_DESCRIBE` (`512x512`), and `IMAGE_SIZE_THUMBNAIL` (`64x64`) in the production JSON. Classification and text detection use the initial size. Image descriptions use the smaller preview. Previews fit within the configured dimensions and preserve aspect ratio. The local thumbnails are padded to the exact configured size.
+
+`scan` can populate thumbnails without Ollama, and `run --no-scan` can backfill thumbnails for already cataloged images. Changed files and thumbnail dimensions refresh their stored PNGs. For a new catalog, or after adding a classifier in the JSON, run `configure` before a normal run. Existing descriptions and tags are reused until their classifier versions or source files change. The `HAS_TEXT` classifier records `Y` or `N` for visible text and does not transcribe it. Select a vision model to run it.
+
+In a SQLite browser with an image BLOB viewer, open the `thumbnail` cell from `u_image_thumbnails`. Its `has_text` column is `NULL` until a text detection result is saved.
+
+```sql
+SELECT path, width, height, mime_type, thumbnail, has_text
+FROM u_image_thumbnails;
+```
 
 ## Choose a model
 

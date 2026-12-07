@@ -17,6 +17,7 @@ from PIL import Image
 from filecat.__main__ import edit_tag, search
 from filecat.backends import BackendError, LLMSettings, Result, execute, llm_settings
 from filecat.catalog import configure, connect, groups, path_key, scan
+from filecat.images import image_sizes
 from filecat.locations import DEFAULT_CONFIG, PROJECT, output_folder, output_path, read_config
 from filecat.runner import run
 
@@ -159,16 +160,48 @@ class PipelineTests(unittest.TestCase):
         scan(self.db, groups(self.db, []))
         self.assertEqual(self.db.execute('SELECT count(*) FROM u_file_tags').fetchone()[0], 0)
 
-    def test_category_and_descriptive_tags_are_both_searchable(self):
+    def test_categories_and_image_descriptions_are_saved_separately(self):
         example = read_config(PROJECT / 'filecat.example.json')
         self.config['classifiers'] = example['classifiers']
         self.configure()
-        result = Result({'category': 'photos', 'tags': ['food', 'Dinner table']}, 'ollama')
-        with patch('filecat.runner.execute', return_value=result):
-            self.assertEqual(self.run_nightly()['outputs_saved'], 1)
+        with Image.new('RGB', (1200, 800), 'red') as original:
+            original.save(self.image)
+        (self.image.parent / 'notes.txt').write_text('Notes', encoding='utf-8')
+        images = image_sizes({'IMAGE_SIZE_INITIAL': '960x768', 'IMAGE_SIZE_DESCRIBE': '512x400'})
+
+        def classify_fixture(job, *args, **kwargs):
+            if job['name'] == 'image_description':
+                self.assertEqual(job['file_type'], 'image')
+                self.assertEqual(kwargs['image_size'], (512, 400))
+                return Result({'description': 'A plate on a dinner table.'}, 'ollama')
+            self.assertEqual(kwargs['image_size'], (960, 768))
+            if job['name'] == 'HAS_TEXT':
+                self.assertEqual(job['file_type'], 'image')
+                return Result({'HAS_TEXT': 'Y'}, 'ollama')
+            category = 'photos' if job['file_type'] == 'image' else 'docs'
+            return Result({'category': category, 'tags': ['Dinner table']}, 'ollama')
+
+        with patch('filecat.runner.execute', side_effect=classify_fixture):
+            self.assertEqual(run(self.db, groups(self.db, []), 30, 10, 1, images=images)['outputs_saved'], 4)
         self.assertEqual(len(search(self.db, ['photos', 'dinner table'])), 1)
-        tags = self.db.execute('SELECT tags FROM u_file_tags').fetchone()['tags']
-        self.assertEqual(json.loads(tags), ['dinner table', 'food', 'photos'])
+        tags = self.db.execute('SELECT tags FROM u_file_tags WHERE filename = ?', (self.image.name,)).fetchone()['tags']
+        self.assertEqual(json.loads(tags), ['dinner table', 'photos'])
+        description, = self.db.execute(
+            "SELECT output_json FROM current_classifier_output WHERE classifier_name = 'image_description'"
+        ).fetchall()
+        self.assertEqual(json.loads(description['output_json']), {'description': 'A plate on a dinner table.'})
+        thumb, = self.db.execute('SELECT width, height, thumbnail, has_text FROM u_image_thumbnails').fetchall()
+        self.assertEqual((thumb['width'], thumb['height'], thumb['has_text']), (64, 64, 'Y'))
+        with Image.open(BytesIO(thumb['thumbnail'])) as preview:
+            self.assertEqual((preview.format, preview.size, preview.getpixel((32, 32))), ('PNG', (64, 64), (255, 0, 0)))
+
+        with Image.new('RGB', (800, 600), 'blue') as updated:
+            updated.save(self.image)
+        scan(self.db, groups(self.db, []), thumbnail_size=(40, 32))
+        thumb = self.db.execute('SELECT thumbnail, has_text FROM u_image_thumbnails').fetchone()
+        self.assertIsNone(thumb['has_text'])
+        with Image.open(BytesIO(thumb['thumbnail'])) as preview:
+            self.assertEqual((preview.size, preview.getpixel((20, 16))), ((40, 32), (0, 0, 255)))
 
     def test_file_change_and_new_prompt_invalidate_automatic_tags(self):
         self.run_nightly()
@@ -209,14 +242,18 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result.value, str(self.image))
 
     def test_codex_adapter_reads_structured_output_and_tokens(self):
-        job = {'method': 'llm', 'prompt_or_handler': 'Tag the image', 'path': str(self.image),
-               'size_bytes': 13, 'file_type': 'image', 'output_schema_json': '{"type":"object"}'}
+        with Image.new('RGB', (1200, 800), 'red') as original:
+            original.save(self.image)
+        job = self.ollama_job()
 
         def fake_codex(command, **options):
             self.assertEqual(command[0], sys.executable)
             output = Path(command[command.index('--output-last-message') + 1])
             output.write_text('{"tags":[]}', encoding='utf-8')
-            self.assertEqual(command[command.index('--image') + 1], str(self.image))
+            preview_path = Path(command[command.index('--image') + 1])
+            self.assertEqual(preview_path.parent, output.parent)
+            with Image.open(preview_path) as preview:
+                self.assertEqual(preview.size, (512, 341))
             self.assertEqual(options['timeout'], 10)
             self.assertEqual(output.parent.parent, self.root)
             return subprocess.CompletedProcess(command, 0, stdout=json.dumps({
@@ -225,7 +262,7 @@ class PipelineTests(unittest.TestCase):
 
         with patch.dict('os.environ', {'FILECAT_CODEX': 'codex'}), \
              patch('filecat.backends.subprocess.run', side_effect=fake_codex):
-            result = execute(job, timeout=10, output_dir=self.root,
+            result = execute(job, timeout=10, output_dir=self.root, image_size=(512, 512),
                              llm=LLMSettings('codex', 'example-model', codex_exe_path=sys.executable))
         self.assertEqual(result, Result({'tags': []}, 'codex', 'example-model', 12))
         with self.assertRaisesRegex(BackendError, 'CODEX_EXE_PATH was not found'):
@@ -284,10 +321,14 @@ class PipelineTests(unittest.TestCase):
         self.config['tags'] = example['tags']
         self.configure()
         summary = run(self.db, groups(self.db, []), 180, 180, 1, llm=settings)
-        self.assertEqual(summary['outputs_saved'], 1)
-        result = self.db.execute('SELECT backend, model, output_json FROM current_classifier_output').fetchone()
+        self.assertEqual(summary['outputs_saved'], 3)
+        outputs = {row['classifier_name']: row for row in self.db.execute('SELECT * FROM current_classifier_output')}
+        result = outputs['file_category']
         self.assertEqual(result['backend'], 'ollama')
         self.assertEqual(result['model'].removesuffix(':latest'), settings.model.removesuffix(':latest'))
         output = json.loads(result['output_json'])
         self.assertIn(output['category'], example['tags'])
         self.assertTrue(output['tags'])
+        description = json.loads(outputs['image_description']['output_json'])['description']
+        self.assertTrue(description and 'red' in description.lower())
+        self.assertEqual(json.loads(outputs['HAS_TEXT']['output_json']), {'HAS_TEXT': 'N'})

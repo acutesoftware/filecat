@@ -8,7 +8,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
+from PIL import Image
 
+from .images import ImageSizes, resized_image
 from .locations import read_config
 
 
@@ -36,7 +38,7 @@ def connect(path):
         db.execute('PRAGMA temp_store = MEMORY')
         db.execute('PRAGMA journal_mode = WAL')
         version = db.execute('PRAGMA user_version').fetchone()[0]
-        if version < 4:
+        if version < 5:
             schema = Path(__file__).with_name('schema.sql').read_text(encoding='utf-8')
             upgrade_eligible = 'DROP VIEW IF EXISTS eligible_classifier;\n' if version < 2 else ''
             db.executescript(f'''BEGIN IMMEDIATE;
@@ -44,7 +46,7 @@ def connect(path):
                 INSERT OR IGNORE INTO catalog_configuration
                     SELECT 1 WHERE EXISTS (SELECT 1 FROM folder_group)
                         OR EXISTS (SELECT 1 FROM classifier) OR EXISTS (SELECT 1 FROM tag);
-                PRAGMA user_version = 4;
+                PRAGMA user_version = 5;
                 COMMIT;''')
     except Exception:
         db.close()
@@ -181,7 +183,7 @@ def groups(db, names):
     return [group['group_id'] for group in enabled if not names or group['name'] in names]
 
 
-def scan(db, group_ids, check_time=lambda: None, output_dir=None):
+def scan(db, group_ids, check_time=lambda: None, output_dir=None, thumbnail_size=ImageSizes().thumbnail):
     scanned = set()
     count = 0
     database = db.execute('PRAGMA database_list').fetchone()['file']
@@ -196,7 +198,42 @@ def scan(db, group_ids, check_time=lambda: None, output_dir=None):
                 skip_prefix = None if explicit_input else output_prefix
                 count += scan_root(db, root, recursive, excluded, check_time, skip_prefix)
                 scanned.add((root, recursive))
+    refresh_thumbnails(db, group_ids, thumbnail_size, check_time)
     return count
+
+
+def refresh_thumbnails(db, group_ids, size, check_time):
+    width, height = size
+    after = 0
+    while group_ids:
+        files = db.execute('''SELECT f.file_id, f.path, f.file_revision, f.size_bytes, f.modified_at
+            FROM file f LEFT JOIN file_thumbnail t USING (file_id)
+            WHERE f.file_id > ? AND f.is_present = 1 AND f.file_type = 'image'
+              AND (t.file_id IS NULL OR t.file_revision != f.file_revision OR t.width != ? OR t.height != ?)
+              AND EXISTS (SELECT 1 FROM file_group g WHERE g.file_id = f.file_id
+                          AND g.group_id IN (SELECT value FROM json_each(?)))
+            ORDER BY f.file_id LIMIT 128''', (after, width, height, encode(group_ids))).fetchall()
+        if not files:
+            break
+        after = files[-1]['file_id']
+        for file_id, filename, revision, file_size, modified_at in files:
+            check_time()
+            path = Path(filename)
+            try:
+                thumb = resized_image(path, size, thumbnail=True)
+                stat = path.stat()
+                if (stat.st_size, stat.st_mtime_ns) != (file_size, modified_at):
+                    continue
+            except (OSError, Image.DecompressionBombError) as exc:
+                LOG.warning('Could not create thumbnail for %s: %s', path, exc)
+                continue
+            with transaction(db):
+                db.execute('''INSERT INTO file_thumbnail (file_id, file_revision, width, height, thumbnail)
+                    SELECT file_id, file_revision, ?, ?, ? FROM file
+                    WHERE file_id = ? AND file_revision = ? AND is_present = 1
+                    ON CONFLICT (file_id) DO UPDATE SET file_revision = excluded.file_revision,
+                        width = excluded.width, height = excluded.height, thumbnail = excluded.thumbnail''',
+                    (width, height, thumb, file_id, revision))
 
 
 def scan_root(db, root, recursive, excluded, check_time, output_prefix):

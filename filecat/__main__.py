@@ -14,6 +14,7 @@ from jsonschema.exceptions import SchemaError, ValidationError
 
 from .backends import llm_settings
 from .catalog import configure, connect, groups, path_key, resolve_tag, scan, transaction
+from .images import image_sizes
 from .locations import DEFAULT_CONFIG, PROJECT, output_folder, output_path, read_config
 from .runner import run
 
@@ -104,19 +105,23 @@ def run_tests(folder, live_config=None, profile_name=None):
 
 def dispatch(db, args, config_path, config, folder):
     if args.command == 'configure':
+        image_sizes(config)
         configure(db, config_path, config)
         return {'configured': str(config_path)}
     if args.command == 'scan':
+        images = image_sizes(config)
         configure(db, config_path, config, if_unconfigured=True)
-        return {'file_observations': scan(db, groups(db, args.group), output_dir=folder)}
+        return {'file_observations': scan(db, groups(db, args.group), output_dir=folder,
+                                          thumbnail_size=images.thumbnail)}
     if args.command == 'run':
         if args.batch_size < 1:
             raise ValueError('Batch size must be positive')
         llm = llm_settings(config, args.llm, args.model)
+        images = image_sizes(config)
         configure(db, config_path, config, if_unconfigured=True)
         return run(db, groups(db, args.group), args.seconds, args.attempt_timeout,
                    args.batch_size, scan_first=not args.no_scan, output_dir=folder, llm=llm,
-                   reclassify=args.reclassify)
+                   reclassify=args.reclassify, images=images)
     if args.command == 'tag':
         edit_tag(db, args.action, args.path, args.name)
         return {'action': args.action, 'path': args.path, 'tag': args.name}

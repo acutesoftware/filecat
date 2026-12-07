@@ -1,4 +1,7 @@
 {
+  "IMAGE_SIZE_INITIAL": "1024x1024",
+  "IMAGE_SIZE_DESCRIBE": "512x512",
+  "IMAGE_SIZE_THUMBNAIL": "64x64",
   "CODEX_EXE_PATH": null,
   "folder_groups": [],
   "llm": {
@@ -32,6 +35,34 @@
           }
         },
         "required": ["category", "tags"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "image_description",
+      "method": "llm",
+      "version": 1,
+      "file_types": ["image"],
+      "prompt_or_handler": "Describe the attached image in one to three plain-language sentences. Mention the main subject, action, setting, and visually distinctive details when apparent. For screenshots, describe what the screen shows. Use only visible evidence. Do not guess identities, location, or diagnoses. If no image is attached or the image cannot be interpreted, return null for description.",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "description": {"type": ["string", "null"], "minLength": 1, "maxLength": 600}
+        },
+        "required": ["description"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "HAS_TEXT",
+      "method": "llm",
+      "version": 1,
+      "file_types": ["image"],
+      "prompt_or_handler": "Inspect the image for visible text. Return HAS_TEXT as Y when you can see letters or numbers, including on signs, labels, documents, interfaces, or screenshots. Return N if there is no visible text. Use the image only. Do not transcribe the text or infer it from the filename.",
+      "output_schema": {
+        "type": "object",
+        "properties": {"HAS_TEXT": {"type": "string", "enum": ["Y", "N"]}},
+        "required": ["HAS_TEXT"],
         "additionalProperties": false
       }
     }

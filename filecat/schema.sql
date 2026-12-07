@@ -19,6 +19,13 @@ CREATE TABLE IF NOT EXISTS folder_group (
     enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
     sort_order INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS file_thumbnail (
+    file_id INTEGER PRIMARY KEY REFERENCES file ON DELETE CASCADE,
+    file_revision INTEGER NOT NULL,
+    width INTEGER NOT NULL CHECK (width > 0),
+    height INTEGER NOT NULL CHECK (height > 0),
+    thumbnail BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS folder_group_path (
     group_id INTEGER NOT NULL REFERENCES folder_group,
     root_path TEXT NOT NULL,
@@ -151,6 +158,13 @@ SELECT o.*, e.name AS classifier_name
 FROM file_classifier_output o JOIN eligible_classifier e USING (file_id, classifier_id)
 WHERE o.file_revision = e.file_revision AND o.classifier_version_id = e.current_version_id
   AND (e.is_initial_tagger = 0 OR e.llm_tags_done = 'Y');
+
+CREATE VIEW IF NOT EXISTS u_image_thumbnails AS
+SELECT f.file_id, f.path, t.width, t.height, 'image/png' AS mime_type, t.thumbnail,
+       json_extract(o.output_json, '$.HAS_TEXT') AS has_text
+FROM file_thumbnail t JOIN file f USING (file_id)
+LEFT JOIN current_classifier_output o ON o.file_id = f.file_id AND o.classifier_name = 'HAS_TEXT'
+WHERE f.is_present = 1 AND f.file_type = 'image' AND t.file_revision = f.file_revision;
 
 CREATE VIEW IF NOT EXISTS file_group AS
 SELECT DISTINCT f.file_id, p.group_id

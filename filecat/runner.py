@@ -8,7 +8,8 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 
 from .backends import BackendError, execute
-from .catalog import encode, now, resolve_tag, scan, tag_key, transaction
+from .catalog import encode, now, refresh_thumbnails, resolve_tag, scan, tag_key, transaction
+from .images import ImageSizes
 
 
 LOG = logging.getLogger(__name__)
@@ -89,7 +90,7 @@ def save(db, job, result, run_id):
 
 
 def run(db, group_ids, seconds, attempt_timeout, batch_size, scan_first=True, output_dir=None, llm=None,
-        reclassify=False):
+        reclassify=False, images=ImageSizes()):
     deadline = time.perf_counter() + seconds
 
     def remaining():
@@ -107,7 +108,9 @@ def run(db, group_ids, seconds, attempt_timeout, batch_size, scan_first=True, ou
     files_requeued = 0
     try:
         if scan_first:
-            scan(db, group_ids, remaining, output_dir)
+            scan(db, group_ids, remaining, output_dir, thumbnail_size=images.thumbnail)
+        else:
+            refresh_thumbnails(db, group_ids, images.thumbnail, remaining)
         if reclassify:
             remaining()
             with transaction(db):
@@ -117,7 +120,7 @@ def run(db, group_ids, seconds, attempt_timeout, batch_size, scan_first=True, ou
                         JOIN file_group g USING (file_id)
                         WHERE e.is_initial_tagger = 1 AND g.group_id IN (SELECT value FROM json_each(?))
                     )''', (json.dumps(group_ids),)).rowcount
-        reason = classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, output_dir, llm)
+        reason = classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, output_dir, llm, images)
     except TimeLimit:
         reason = 'time_limit'
     except KeyboardInterrupt:
@@ -133,7 +136,7 @@ def run(db, group_ids, seconds, attempt_timeout, batch_size, scan_first=True, ou
     return summary
 
 
-def classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, output_dir, llm):
+def classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, output_dir, llm, images):
     for initial in (True, False):
         remaining()
         for job in batches(db, group_ids, initial, batch_size):
@@ -141,7 +144,11 @@ def classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, outp
             result = None
             try:
                 verify_file(job)
-                result = execute(job, timeout, output_dir=output_dir, llm=llm)
+                if (llm and llm.backend == 'ollama' and not llm.vision and job['method'] == 'llm'
+                        and job['file_type'] == 'image' and job['name'] in ('image_description', 'HAS_TEXT')):
+                    continue
+                image_size = images.describe if job['name'] == 'image_description' else images.initial
+                result = execute(job, timeout, output_dir=output_dir, llm=llm, image_size=image_size)
                 save(db, job, result, run_id)
             except sqlite3.Error:
                 raise

@@ -9,15 +9,14 @@ import sys
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
-from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from PIL import Image, ImageOps
+from PIL import UnidentifiedImageError
 
+from .images import ImageSizes, resized_image
 
-OLLAMA_IMAGE_MAX_EDGE = 1024
 DEFAULT_OLLAMA_MODEL = 'qwen3.5:9b'
 DEFAULT_QWEN_CONTEXT = 8192
 
@@ -71,7 +70,7 @@ class BackendError(Exception):
         self.usage_limit = usage_limit
 
 
-def execute(job, timeout, output_dir=None, llm=None):
+def execute(job, timeout, output_dir=None, llm=None, image_size=ImageSizes().initial):
     method = job['method']
     body = job['prompt_or_handler']
     if method == 'rule':
@@ -92,9 +91,9 @@ def execute(job, timeout, output_dir=None, llm=None):
         return Result(json.loads(process.stdout), 'python')
     llm = llm or LLMSettings()
     if llm.backend == 'ollama':
-        return ollama(job, timeout, llm)
+        return ollama(job, timeout, llm, image_size)
     if llm.backend == 'codex':
-        return codex(job, timeout, llm.model, output_dir, llm.codex_exe_path)
+        return codex(job, timeout, llm.model, output_dir, llm.codex_exe_path, image_size)
     raise BackendError(f'Unknown LLM backend: {llm.backend}')
 
 
@@ -117,23 +116,21 @@ def classification_prompt(job, text_bytes):
     return prompt
 
 
-def ollama_image(path):
-    with Image.open(path) as source, BytesIO() as buffer:
-        image = ImageOps.exif_transpose(source)
-        image.thumbnail((OLLAMA_IMAGE_MAX_EDGE, OLLAMA_IMAGE_MAX_EDGE), Image.Resampling.LANCZOS)
-        image.convert('RGB').save(buffer, format='JPEG', quality=85)
-        return base64.b64encode(buffer.getvalue()).decode('ascii')
+def image_input(job, size):
+    try:
+        return resized_image(job['path'], size)
+    except UnidentifiedImageError as exc:
+        raise BackendError(f'Cannot decode image {Path(job["path"]).name}') from exc
 
 
-def ollama(job, timeout, settings):
+def ollama(job, timeout, settings, image_size):
     url = urlsplit(settings.ollama_url)
     if (url.scheme != 'http' or url.hostname not in ('127.0.0.1', 'localhost', '::1')
             or url.path not in ('', '/') or url.username is not None or url.query or url.fragment):
         raise BackendError('llm.ollama_url must be an HTTP URL on localhost')
     message = {'role': 'user', 'content': classification_prompt(job, 2048)}
-    path = Path(job['path'])
-    if settings.vision and job['file_type'] == 'image' and path.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp'):
-        message['images'] = [ollama_image(path)]
+    if settings.vision and job['file_type'] == 'image':
+        message['images'] = [base64.b64encode(image_input(job, image_size)).decode('ascii')]
     options = {'temperature': 0}
     num_ctx = settings.num_ctx
     if num_ctx is None and settings.model == DEFAULT_OLLAMA_MODEL:
@@ -163,7 +160,7 @@ def ollama(job, timeout, settings):
                   data.get('prompt_eval_count', 0) + data.get('eval_count', 0))
 
 
-def codex(job, timeout, model, output_dir=None, codex_exe_path=None):
+def codex(job, timeout, model, output_dir, codex_exe_path, image_size):
     if codex_exe_path is not None:
         if not isinstance(codex_exe_path, str) or not Path(codex_exe_path).is_absolute():
             raise BackendError('CODEX_EXE_PATH in the JSON config must be a full executable path')
@@ -172,7 +169,6 @@ def codex(job, timeout, model, output_dir=None, codex_exe_path=None):
     executable = codex_exe_path or os.environ.get('FILECAT_CODEX') or shutil.which('codex')
     if not executable:
         raise BackendError('Codex CLI was not found. Set CODEX_EXE_PATH in the JSON config.')
-    path = Path(job['path'])
     with TemporaryDirectory(prefix='filecat-codex-', dir=output_dir) as directory:
         schema = Path(directory, 'schema.json')
         output = Path(directory, 'output.json')
@@ -184,7 +180,9 @@ def codex(job, timeout, model, output_dir=None, codex_exe_path=None):
             command += ['--model', model]
         prompt = classification_prompt(job, 65536)
         if job['file_type'] == 'image':
-            command += ['--image', str(path)]
+            preview = Path(directory, 'preview.jpg')
+            preview.write_bytes(image_input(job, image_size))
+            command += ['--image', str(preview)]
         env = dict(os.environ, TEMP=directory, TMP=directory, TMPDIR=directory)
         process = subprocess.run(command, cwd=directory, env=env, input=prompt, capture_output=True,
                                  encoding='utf-8', errors='replace', timeout=timeout, check=False)
