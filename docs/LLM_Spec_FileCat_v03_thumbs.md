@@ -19,4 +19,6 @@ resize the image again to IMAGE_SIZE_DESCRIBE=512x512 and use this to send to LL
 
 ## change v03_03 - save this image to the database
 
-resize the image to 64x64 and save it as blob to database - SQLite should be able to view the image
+resize the image to 128x128 and save it as blob to database in the files table - SQLite should be able to view the image
+
+Also, update the view u_file_tag to include the image

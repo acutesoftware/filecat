@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -128,6 +129,34 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)['files_requeued'], 1)
         self.assertEqual(json.loads(result.stdout)['outputs_saved'], 1)
 
+    def test_v5_thumbnail_table_is_migrated_into_file(self):
+        legacy_path = self.root / 'legacy.sqlite3'
+        with closing(sqlite3.connect(legacy_path)) as legacy:
+            legacy.executescript('''
+                CREATE TABLE file (
+                    file_id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, file_type TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL, modified_at INTEGER NOT NULL,
+                    file_revision INTEGER NOT NULL DEFAULT 1, llm_tags_done TEXT NOT NULL DEFAULT 'N',
+                    last_seen_at TEXT NOT NULL, is_present INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE file_thumbnail (
+                    file_id INTEGER PRIMARY KEY, file_revision INTEGER NOT NULL,
+                    width INTEGER NOT NULL, height INTEGER NOT NULL, thumbnail BLOB NOT NULL
+                );
+                INSERT INTO file VALUES (1, 'legacy.png', 'image', 3, 1, 2, 'N', 'now', 1);
+                INSERT INTO file_thumbnail VALUES (1, 2, 64, 64, X'89504E47');
+                PRAGMA user_version = 5;
+            ''')
+            legacy.commit()
+        with closing(connect(legacy_path)) as migrated:
+            row = migrated.execute('''SELECT thumbnail, thumbnail_width, thumbnail_height,
+                                      thumbnail_revision FROM file''').fetchone()
+            self.assertEqual(tuple(row), (b'\x89PNG', 64, 64, 2))
+            self.assertIsNone(migrated.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'file_thumbnail'"
+            ).fetchone())
+            self.assertEqual(migrated.execute('PRAGMA user_version').fetchone()[0], 6)
+
     def test_wildcard_tagger_handles_new_types_and_preserves_exact_precedence(self):
         self.run_nightly()
         self.config['classifiers'].append({
@@ -191,9 +220,15 @@ class PipelineTests(unittest.TestCase):
         ).fetchall()
         self.assertEqual(json.loads(description['output_json']), {'description': 'A plate on a dinner table.'})
         thumb, = self.db.execute('SELECT width, height, thumbnail, has_text FROM u_image_thumbnails').fetchall()
-        self.assertEqual((thumb['width'], thumb['height'], thumb['has_text']), (64, 64, 'Y'))
+        self.assertEqual((thumb['width'], thumb['height'], thumb['has_text']), (128, 128, 'Y'))
         with Image.open(BytesIO(thumb['thumbnail'])) as preview:
-            self.assertEqual((preview.format, preview.size, preview.getpixel((32, 32))), ('PNG', (64, 64), (255, 0, 0)))
+            self.assertEqual((preview.format, preview.size, preview.getpixel((64, 64))),
+                             ('PNG', (128, 128), (255, 0, 0)))
+        stored = self.db.execute('SELECT thumbnail FROM file WHERE path = ?',
+                                 (path_key(self.image),)).fetchone()['thumbnail']
+        exposed = self.db.execute('SELECT thumbnail FROM u_file_tags WHERE path = ?',
+                                  (path_key(self.image),)).fetchone()['thumbnail']
+        self.assertEqual(stored, exposed)
 
         with Image.new('RGB', (800, 600), 'blue') as updated:
             updated.save(self.image)

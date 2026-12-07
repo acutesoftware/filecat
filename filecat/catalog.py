@@ -4,7 +4,7 @@ import os
 import sqlite3
 import unicodedata
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
@@ -38,15 +38,42 @@ def connect(path):
         db.execute('PRAGMA temp_store = MEMORY')
         db.execute('PRAGMA journal_mode = WAL')
         version = db.execute('PRAGMA user_version').fetchone()[0]
-        if version < 5:
+        if version < 6:
             schema = Path(__file__).with_name('schema.sql').read_text(encoding='utf-8')
             upgrade_eligible = 'DROP VIEW IF EXISTS eligible_classifier;\n' if version < 2 else ''
+            tables = {row['name'] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+            columns = ({row['name'] for row in db.execute('PRAGMA table_info(file)')}
+                       if 'file' in tables else set())
+            additions = {
+                'thumbnail': 'BLOB',
+                'thumbnail_width': 'INTEGER CHECK (thumbnail_width IS NULL OR thumbnail_width > 0)',
+                'thumbnail_height': 'INTEGER CHECK (thumbnail_height IS NULL OR thumbnail_height > 0)',
+                'thumbnail_revision': 'INTEGER',
+            }
+            alter_file = (''.join(
+                f'ALTER TABLE file ADD COLUMN {name} {definition};\n'
+                for name, definition in additions.items() if name not in columns
+            ) if 'file' in tables else '')
+            migrate_thumbnails = ''
+            if 'file_thumbnail' in tables:
+                migrate_thumbnails = '''
+                    UPDATE file SET
+                        thumbnail = (SELECT thumbnail FROM file_thumbnail t WHERE t.file_id = file.file_id),
+                        thumbnail_width = (SELECT width FROM file_thumbnail t WHERE t.file_id = file.file_id),
+                        thumbnail_height = (SELECT height FROM file_thumbnail t WHERE t.file_id = file.file_id),
+                        thumbnail_revision = (SELECT file_revision FROM file_thumbnail t WHERE t.file_id = file.file_id)
+                    WHERE EXISTS (SELECT 1 FROM file_thumbnail t WHERE t.file_id = file.file_id);
+                    DROP TABLE file_thumbnail;
+                '''
             db.executescript(f'''BEGIN IMMEDIATE;
-                {upgrade_eligible}{schema}
+                DROP VIEW IF EXISTS u_image_thumbnails;
+                DROP VIEW IF EXISTS u_file_tags;
+                {upgrade_eligible}{alter_file}{migrate_thumbnails}{schema}
                 INSERT OR IGNORE INTO catalog_configuration
                     SELECT 1 WHERE EXISTS (SELECT 1 FROM folder_group)
                         OR EXISTS (SELECT 1 FROM classifier) OR EXISTS (SELECT 1 FROM tag);
-                PRAGMA user_version = 5;
+                PRAGMA user_version = 6;
                 COMMIT;''')
     except Exception:
         db.close()
@@ -207,9 +234,10 @@ def refresh_thumbnails(db, group_ids, size, check_time):
     after = 0
     while group_ids:
         files = db.execute('''SELECT f.file_id, f.path, f.file_revision, f.size_bytes, f.modified_at
-            FROM file f LEFT JOIN file_thumbnail t USING (file_id)
+            FROM file f
             WHERE f.file_id > ? AND f.is_present = 1 AND f.file_type = 'image'
-              AND (t.file_id IS NULL OR t.file_revision != f.file_revision OR t.width != ? OR t.height != ?)
+              AND (f.thumbnail IS NULL OR f.thumbnail_revision != f.file_revision
+                   OR f.thumbnail_width != ? OR f.thumbnail_height != ?)
               AND EXISTS (SELECT 1 FROM file_group g WHERE g.file_id = f.file_id
                           AND g.group_id IN (SELECT value FROM json_each(?)))
             ORDER BY f.file_id LIMIT 128''', (after, width, height, encode(group_ids))).fetchall()
@@ -228,11 +256,9 @@ def refresh_thumbnails(db, group_ids, size, check_time):
                 LOG.warning('Could not create thumbnail for %s: %s', path, exc)
                 continue
             with transaction(db):
-                db.execute('''INSERT INTO file_thumbnail (file_id, file_revision, width, height, thumbnail)
-                    SELECT file_id, file_revision, ?, ?, ? FROM file
-                    WHERE file_id = ? AND file_revision = ? AND is_present = 1
-                    ON CONFLICT (file_id) DO UPDATE SET file_revision = excluded.file_revision,
-                        width = excluded.width, height = excluded.height, thumbnail = excluded.thumbnail''',
+                db.execute('''UPDATE file SET thumbnail_width = ?, thumbnail_height = ?,
+                        thumbnail = ?, thumbnail_revision = file_revision
+                    WHERE file_id = ? AND file_revision = ? AND is_present = 1''',
                     (width, height, thumb, file_id, revision))
 
 
@@ -242,6 +268,8 @@ def scan_root(db, root, recursive, excluded, check_time, output_prefix):
     count = 0
     directories = [root]
     with transaction(db):
+        while db.execute('SELECT 1 FROM file WHERE last_seen_at = ? LIMIT 1', (seen_at,)).fetchone():
+            seen_at = (datetime.fromisoformat(seen_at) + timedelta(microseconds=1)).isoformat()
         while directories:
             directory = directories.pop()
             check_time()

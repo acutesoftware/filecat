@@ -79,7 +79,8 @@ def search(db, names):
     tags = {resolve_tag(db, name) for name in names}
     if None in tags:
         return []
-    return [dict(row) for row in db.execute('''SELECT f.*,
+    return [dict(row) for row in db.execute('''SELECT f.file_id, f.path, f.file_type, f.size_bytes,
+        f.modified_at, f.file_revision, f.llm_tags_done, f.last_seen_at, f.is_present,
         (SELECT json_group_array(tag_key) FROM effective_file_tag e JOIN tag USING (tag_id)
          WHERE e.file_id = f.file_id) AS tags
         FROM file f WHERE f.is_present = 1 AND NOT EXISTS (

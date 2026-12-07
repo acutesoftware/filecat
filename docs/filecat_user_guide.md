@@ -43,11 +43,11 @@ Repeated `--tag` filters require all listed tags. `search` with no filters lists
 
 ## Image sizes, text detection, and thumbnails
 
-Set `IMAGE_SIZE_INITIAL` (default `1024x1024`), `IMAGE_SIZE_DESCRIBE` (`512x512`), and `IMAGE_SIZE_THUMBNAIL` (`64x64`) in the production JSON. Classification and text detection use the initial size. Image descriptions use the smaller preview. Previews fit within the configured dimensions and preserve aspect ratio. The local thumbnails are padded to the exact configured size.
+Set `IMAGE_SIZE_INITIAL` (default `1024x1024`), `IMAGE_SIZE_DESCRIBE` (`512x512`), and `IMAGE_SIZE_THUMBNAIL` (`128x128`) in the production JSON. Classification and text detection use the initial size. Image descriptions use the smaller preview. Previews fit within the configured dimensions and preserve aspect ratio. The local thumbnails are padded to the exact configured size.
 
 `scan` can populate thumbnails without Ollama, and `run --no-scan` can backfill thumbnails for already cataloged images. Changed files and thumbnail dimensions refresh their stored PNGs. For a new catalog, or after adding a classifier in the JSON, run `configure` before a normal run. Existing descriptions and tags are reused until their classifier versions or source files change. The `HAS_TEXT` classifier records `Y` or `N` for visible text and does not transcribe it. Select a vision model to run it.
 
-In a SQLite browser with an image BLOB viewer, open the `thumbnail` cell from `u_image_thumbnails`. Its `has_text` column is `NULL` until a text detection result is saved.
+Thumbnails are stored in the `file.thumbnail` BLOB column. In a SQLite browser with an image BLOB viewer, open the `thumbnail` cell from `u_file_tags` or `u_image_thumbnails`. The latter view's `has_text` column is `NULL` until a text detection result is saved.
 
 ```sql
 SELECT path, width, height, mime_type, thumbnail, has_text

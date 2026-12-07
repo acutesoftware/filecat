@@ -9,7 +9,7 @@ from PIL import Image, ImageOps
 class ImageSizes:
     initial: tuple[int, int] = (1024, 1024)
     describe: tuple[int, int] = (512, 512)
-    thumbnail: tuple[int, int] = (64, 64)
+    thumbnail: tuple[int, int] = (128, 128)
 
 
 def image_sizes(config):

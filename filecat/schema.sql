@@ -11,20 +11,17 @@ CREATE TABLE IF NOT EXISTS file (
     file_revision INTEGER NOT NULL DEFAULT 1,
     llm_tags_done TEXT NOT NULL DEFAULT 'N' CHECK (llm_tags_done IN ('N', 'Y')),
     last_seen_at TEXT NOT NULL,
-    is_present INTEGER NOT NULL DEFAULT 1 CHECK (is_present IN (0, 1))
+    is_present INTEGER NOT NULL DEFAULT 1 CHECK (is_present IN (0, 1)),
+    thumbnail BLOB,
+    thumbnail_width INTEGER CHECK (thumbnail_width IS NULL OR thumbnail_width > 0),
+    thumbnail_height INTEGER CHECK (thumbnail_height IS NULL OR thumbnail_height > 0),
+    thumbnail_revision INTEGER
 );
 CREATE TABLE IF NOT EXISTS folder_group (
     group_id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
     enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
     sort_order INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS file_thumbnail (
-    file_id INTEGER PRIMARY KEY REFERENCES file ON DELETE CASCADE,
-    file_revision INTEGER NOT NULL,
-    width INTEGER NOT NULL CHECK (width > 0),
-    height INTEGER NOT NULL CHECK (height > 0),
-    thumbnail BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS folder_group_path (
     group_id INTEGER NOT NULL REFERENCES folder_group,
@@ -137,6 +134,7 @@ SELECT
     substr(f.path, length(rtrim(f.path, replace(f.path, '/', ''))) + 1) AS filename,
     f.llm_tags_done,
     f.path,
+    CASE WHEN f.thumbnail_revision = f.file_revision THEN f.thumbnail END AS thumbnail,
     (SELECT json_group_array(tag_key) FROM (
         SELECT t.tag_key
         FROM effective_file_tag e JOIN tag t USING (tag_id)
@@ -160,11 +158,13 @@ WHERE o.file_revision = e.file_revision AND o.classifier_version_id = e.current_
   AND (e.is_initial_tagger = 0 OR e.llm_tags_done = 'Y');
 
 CREATE VIEW IF NOT EXISTS u_image_thumbnails AS
-SELECT f.file_id, f.path, t.width, t.height, 'image/png' AS mime_type, t.thumbnail,
+SELECT f.file_id, f.path, f.thumbnail_width AS width, f.thumbnail_height AS height,
+       'image/png' AS mime_type, f.thumbnail,
        json_extract(o.output_json, '$.HAS_TEXT') AS has_text
-FROM file_thumbnail t JOIN file f USING (file_id)
+FROM file f
 LEFT JOIN current_classifier_output o ON o.file_id = f.file_id AND o.classifier_name = 'HAS_TEXT'
-WHERE f.is_present = 1 AND f.file_type = 'image' AND t.file_revision = f.file_revision;
+WHERE f.is_present = 1 AND f.file_type = 'image' AND f.thumbnail IS NOT NULL
+  AND f.thumbnail_revision = f.file_revision;
 
 CREATE VIEW IF NOT EXISTS file_group AS
 SELECT DISTINCT f.file_id, p.group_id

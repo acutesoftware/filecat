@@ -1,7 +1,7 @@
 {
   "IMAGE_SIZE_INITIAL": "1024x1024",
   "IMAGE_SIZE_DESCRIBE": "512x512",
-  "IMAGE_SIZE_THUMBNAIL": "64x64",
+  "IMAGE_SIZE_THUMBNAIL": "128x128",
   "CODEX_EXE_PATH": null,
   "folder_groups": [],
   "llm": {
