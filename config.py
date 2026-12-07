@@ -1,0 +1,1 @@
+PROD_FOLDER = r"D:\DATA_LLM\SAMPLE_DATA\filecat"

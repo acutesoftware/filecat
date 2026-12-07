@@ -1,9 +1,11 @@
 import json
 from pathlib import Path
 
+from config import PROD_FOLDER
+
 
 PROJECT = Path(__file__).resolve().parent.parent
-DEFAULT_CONFIG = PROJECT / 'filecat.local.json'
+DEFAULT_CONFIG = Path(PROD_FOLDER) / 'filecat.local.json'
 
 
 def read_config(path):
@@ -11,7 +13,7 @@ def read_config(path):
 
 
 def output_folder(config_path, config):
-    value = config.get('output_folder')
+    value = config.get('output_folder', str(config_path.parent))
     if not isinstance(value, str) or not value.strip():
         raise ValueError('Set output_folder in the JSON configuration')
     path = config_path.parent / value

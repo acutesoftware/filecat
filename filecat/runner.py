@@ -55,6 +55,11 @@ def save(db, job, result, run_id):
         tags = result.value.get('tags') if isinstance(result.value, dict) else result.value
         if not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
             raise ValueError('Initial tagger must return a list of tag names or an object with a tags list')
+        if isinstance(result.value, dict) and 'category' in result.value:
+            category = result.value['category']
+            if not isinstance(category, str):
+                raise ValueError('Initial tagger category must be a tag name')
+            tags = [category, *tags]
         for tag in tags:
             tag_key(tag)
     with transaction(db):
@@ -83,8 +88,8 @@ def save(db, job, result, run_id):
             reported_tokens = reported_tokens + ? WHERE run_id = ?''', (result.tokens, run_id))
 
 
-def run(db, group_ids, seconds, attempt_timeout, batch_size, model, scan_first=True, output_dir=None,
-        codex_exe_path=None):
+def run(db, group_ids, seconds, attempt_timeout, batch_size, scan_first=True, output_dir=None, llm=None,
+        reclassify=False):
     deadline = time.perf_counter() + seconds
 
     def remaining():
@@ -99,11 +104,20 @@ def run(db, group_ids, seconds, attempt_timeout, batch_size, model, scan_first=T
         start = (run_id - 1) % len(group_ids)
         group_ids = group_ids[start:] + group_ids[:start]
     reason = 'error'
+    files_requeued = 0
     try:
         if scan_first:
             scan(db, group_ids, remaining, output_dir)
-        reason = classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, model, output_dir,
-                          codex_exe_path)
+        if reclassify:
+            remaining()
+            with transaction(db):
+                files_requeued = db.execute('''UPDATE file SET llm_tags_done = 'N'
+                    WHERE llm_tags_done = 'Y' AND file_id IN (
+                        SELECT e.file_id FROM eligible_classifier e
+                        JOIN file_group g USING (file_id)
+                        WHERE e.is_initial_tagger = 1 AND g.group_id IN (SELECT value FROM json_each(?))
+                    )''', (json.dumps(group_ids),)).rowcount
+        reason = classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, output_dir, llm)
     except TimeLimit:
         reason = 'time_limit'
     except KeyboardInterrupt:
@@ -113,10 +127,13 @@ def run(db, group_ids, seconds, attempt_timeout, batch_size, model, scan_first=T
         with db:
             db.execute('UPDATE classification_run SET finished_at = ?, stop_reason = ? WHERE run_id = ?',
                        (now(), reason, run_id))
-    return dict(db.execute('SELECT * FROM classification_run WHERE run_id = ?', (run_id,)).fetchone())
+    summary = dict(db.execute('SELECT * FROM classification_run WHERE run_id = ?', (run_id,)).fetchone())
+    if reclassify:
+        summary['files_requeued'] = files_requeued
+    return summary
 
 
-def classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, model, output_dir, codex_exe_path):
+def classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, output_dir, llm):
     for initial in (True, False):
         remaining()
         for job in batches(db, group_ids, initial, batch_size):
@@ -124,7 +141,7 @@ def classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, mode
             result = None
             try:
                 verify_file(job)
-                result = execute(job, timeout, model, output_dir, codex_exe_path)
+                result = execute(job, timeout, output_dir=output_dir, llm=llm)
                 save(db, job, result, run_id)
             except sqlite3.Error:
                 raise

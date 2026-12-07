@@ -1,3 +1,7 @@
+CREATE TABLE IF NOT EXISTS catalog_configuration (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1)
+);
+
 CREATE TABLE IF NOT EXISTS file (
     file_id INTEGER PRIMARY KEY,
     path TEXT NOT NULL UNIQUE,
@@ -106,13 +110,34 @@ CREATE VIEW IF NOT EXISTS eligible_classifier AS
 SELECT f.file_id, f.path, f.file_type, f.file_revision, f.llm_tags_done,
        f.size_bytes, f.modified_at, c.classifier_id, c.name, c.method,
        c.current_version_id, m.is_initial_tagger
-FROM file f JOIN file_type_classifier m USING (file_type) JOIN classifier c USING (classifier_id)
+FROM file f JOIN file_type_classifier m ON m.file_type IN (f.file_type, '*')
+JOIN classifier c USING (classifier_id)
 WHERE f.is_present = 1 AND c.enabled = 1 AND c.current_version_id IS NOT NULL
+  AND (m.file_type != '*' OR NOT EXISTS (
+      SELECT 1 FROM file_type_classifier exact JOIN classifier ce USING (classifier_id)
+      WHERE exact.file_type = f.file_type AND ce.enabled = 1
+        AND (exact.classifier_id = m.classifier_id OR (exact.is_initial_tagger = 1 AND m.is_initial_tagger = 1))
+  ))
   AND NOT EXISTS (
       SELECT 1 FROM classifier_required_tag req WHERE req.classifier_id = c.classifier_id
         AND NOT EXISTS (SELECT 1 FROM effective_file_tag t
                         WHERE t.file_id = f.file_id AND t.tag_id = req.tag_id)
   );
+
+CREATE VIEW IF NOT EXISTS u_file_tags AS
+SELECT
+    -- Paths use forward slashes. Trim all trailing characters except the last slash.
+    substr(f.path, length(rtrim(f.path, replace(f.path, '/', ''))) + 1) AS filename,
+    f.llm_tags_done,
+    f.path,
+    (SELECT json_group_array(tag_key) FROM (
+        SELECT t.tag_key
+        FROM effective_file_tag e JOIN tag t USING (tag_id)
+        WHERE e.file_id = f.file_id
+        ORDER BY t.tag_key
+    )) AS tags
+FROM file f
+WHERE f.is_present = 1;
 
 CREATE VIEW IF NOT EXISTS pending_classifier AS
 SELECT e.* FROM eligible_classifier e

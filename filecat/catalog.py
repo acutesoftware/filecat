@@ -30,11 +30,25 @@ def path_key(path):
 
 def connect(path):
     db = sqlite3.connect(path)
-    db.row_factory = sqlite3.Row
-    db.execute('PRAGMA foreign_keys = ON')
-    db.execute('PRAGMA temp_store = MEMORY')
-    db.execute('PRAGMA journal_mode = WAL')
-    db.executescript(Path(__file__).with_name('schema.sql').read_text(encoding='utf-8'))
+    try:
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA foreign_keys = ON')
+        db.execute('PRAGMA temp_store = MEMORY')
+        db.execute('PRAGMA journal_mode = WAL')
+        version = db.execute('PRAGMA user_version').fetchone()[0]
+        if version < 4:
+            schema = Path(__file__).with_name('schema.sql').read_text(encoding='utf-8')
+            upgrade_eligible = 'DROP VIEW IF EXISTS eligible_classifier;\n' if version < 2 else ''
+            db.executescript(f'''BEGIN IMMEDIATE;
+                {upgrade_eligible}{schema}
+                INSERT OR IGNORE INTO catalog_configuration
+                    SELECT 1 WHERE EXISTS (SELECT 1 FROM folder_group)
+                        OR EXISTS (SELECT 1 FROM classifier) OR EXISTS (SELECT 1 FROM tag);
+                PRAGMA user_version = 4;
+                COMMIT;''')
+    except Exception:
+        db.close()
+        raise
     return db
 
 
@@ -67,13 +81,15 @@ def resolve_tag(db, name, create=False):
 def initial_versions(db):
     return dict(db.execute('''SELECT m.file_type, c.current_version_id
         FROM file_type_classifier m JOIN classifier c USING (classifier_id)
-        WHERE m.is_initial_tagger = 1''').fetchall())
+        WHERE m.is_initial_tagger = 1 AND c.enabled = 1''').fetchall())
 
 
-def configure(db, path, config=None):
+def configure(db, path, config=None, *, if_unconfigured=False):
     if config is None:
         config = read_config(path)
     with transaction(db):
+        if if_unconfigured and db.execute('SELECT 1 FROM catalog_configuration').fetchone():
+            return
         old_versions = initial_versions(db)
         db.execute('UPDATE folder_group SET enabled = 0')
         db.execute('UPDATE classifier SET enabled = 0')
@@ -105,10 +121,14 @@ def configure(db, path, config=None):
         for definition in config.get('classifiers', []):
             configure_classifier(db, definition)
         new_versions = initial_versions(db)
-        db.executemany("UPDATE file SET llm_tags_done = 'N' WHERE file_type = ?", (
-            (file_type,) for file_type in old_versions.keys() | new_versions.keys()
-            if old_versions.get(file_type) != new_versions.get(file_type)
-        ))
+        if old_versions != new_versions:
+            file_types = db.execute('SELECT DISTINCT file_type FROM file').fetchall()
+            db.executemany("UPDATE file SET llm_tags_done = 'N' WHERE file_type = ?", (
+                (file_type,) for file_type, in file_types
+                if old_versions.get(file_type, old_versions.get('*')) !=
+                new_versions.get(file_type, new_versions.get('*'))
+            ))
+        db.execute('INSERT OR IGNORE INTO catalog_configuration VALUES (1)')
 
 
 def configure_classifier(db, definition):
@@ -171,7 +191,10 @@ def scan(db, group_ids, check_time=lambda: None, output_dir=None):
         for root, recursive in db.execute('SELECT root_path, recursive FROM folder_group_path WHERE group_id = ?',
                                           (group_id,)).fetchall():
             if (root, recursive) not in scanned:
-                count += scan_root(db, root, recursive, excluded, check_time, output_prefix)
+                # Explicit source subfolders may sit alongside the catalog in PROD_FOLDER.
+                explicit_input = output_prefix and root.startswith(output_prefix) and root != output_prefix
+                skip_prefix = None if explicit_input else output_prefix
+                count += scan_root(db, root, recursive, excluded, check_time, skip_prefix)
                 scanned.add((root, recursive))
     return count
 
@@ -206,8 +229,9 @@ def scan_root(db, root, recursive, excluded, check_time, output_prefix):
         if complete:
             db.execute('''UPDATE file SET is_present = 0
                 WHERE is_present = 1 AND last_seen_at != ? AND substr(path, 1, length(?)) = ?
-                  AND (? OR instr(substr(path, length(?) + 1), '/') = 0)''',
-                (seen_at, root, root, recursive, root))
+                  AND (? OR instr(substr(path, length(?) + 1), '/') = 0)
+                  AND (? IS NULL OR substr(path, 1, length(?)) != ?)''',
+                (seen_at, root, root, recursive, root, output_prefix, output_prefix, output_prefix))
     return count
 
 

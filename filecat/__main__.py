@@ -12,6 +12,7 @@ from tempfile import NamedTemporaryFile
 
 from jsonschema.exceptions import SchemaError, ValidationError
 
+from .backends import llm_settings
 from .catalog import configure, connect, groups, path_key, resolve_tag, scan, transaction
 from .locations import DEFAULT_CONFIG, PROJECT, output_folder, output_path, read_config
 from .runner import run
@@ -38,8 +39,10 @@ def parser():
     nightly.add_argument('--seconds', type=positive_seconds, default=3600)
     nightly.add_argument('--attempt-timeout', type=positive_seconds, default=180)
     nightly.add_argument('--batch-size', type=int, default=5)
-    nightly.add_argument('--model', help='Optional Codex model override')
+    nightly.add_argument('--llm', help='LLM profile from the JSON config')
+    nightly.add_argument('--model', help='Override the selected profile model for this run')
     nightly.add_argument('--no-scan', action='store_true')
+    nightly.add_argument('--reclassify', action='store_true', help='Rerun initial tagging for completed files in the selected groups')
     find = commands.add_parser('search', help='List present files with all requested effective tags')
     find.add_argument('--tag', action='append', default=[])
     tag = commands.add_parser('tag', help='Manually assign, exclude, or clear a tag')
@@ -50,7 +53,9 @@ def parser():
     outputs.add_argument('--path')
     outputs.add_argument('--classifier')
     commands.add_parser('runs', help='List nightly run summaries')
-    commands.add_parser('test', help='Run the repository tests and save a report')
+    test = commands.add_parser('test', help='Run the repository tests and save a report')
+    test.add_argument('--live-ollama', action='store_true', help='Also classify a synthetic image with local Ollama')
+    test.add_argument('--llm', help='Ollama profile for the live test (defaults to the configured profile)')
     return cli
 
 
@@ -82,10 +87,14 @@ def search(db, names):
         ORDER BY f.path''', (json.dumps(sorted(tags)),))]
 
 
-def run_tests(folder):
+def run_tests(folder, live_config=None, profile_name=None):
     test_dir = output_path(folder, 'tests')
     test_dir.mkdir(exist_ok=True)
     env = dict(os.environ, FILECAT_TEST_OUTPUT=str(test_dir))
+    if live_config is not None:
+        env['FILECAT_LIVE_OLLAMA'] = json.dumps([str(live_config), profile_name])
+    else:
+        env.pop('FILECAT_LIVE_OLLAMA', None)
     with NamedTemporaryFile(dir=test_dir, prefix='test-results-', suffix='.log', delete=False) as report:
         result = subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-v'],
                                 cwd=PROJECT, env=env, stdout=report, stderr=subprocess.STDOUT, check=False)
@@ -98,13 +107,16 @@ def dispatch(db, args, config_path, config, folder):
         configure(db, config_path, config)
         return {'configured': str(config_path)}
     if args.command == 'scan':
+        configure(db, config_path, config, if_unconfigured=True)
         return {'file_observations': scan(db, groups(db, args.group), output_dir=folder)}
     if args.command == 'run':
         if args.batch_size < 1:
             raise ValueError('Batch size must be positive')
+        llm = llm_settings(config, args.llm, args.model)
+        configure(db, config_path, config, if_unconfigured=True)
         return run(db, groups(db, args.group), args.seconds, args.attempt_timeout,
-                   args.batch_size, args.model, scan_first=not args.no_scan, output_dir=folder,
-                   codex_exe_path=config.get('CODEX_EXE_PATH'))
+                   args.batch_size, scan_first=not args.no_scan, output_dir=folder, llm=llm,
+                   reclassify=args.reclassify)
     if args.command == 'tag':
         edit_tag(db, args.action, args.path, args.name)
         return {'action': args.action, 'path': args.path, 'tag': args.name}
@@ -130,7 +142,9 @@ def main():
         config = read_config(config_path)
         folder = output_folder(config_path, config)
         if args.command == 'test':
-            return run_tests(folder)
+            if args.llm and not args.live_ollama:
+                raise ValueError('test --llm requires --live-ollama')
+            return run_tests(folder, config_path if args.live_ollama else None, args.llm)
         db_path = output_path(folder, args.db)
         log_path = output_path(folder, 'filecat.log')
         if db_path == log_path:

@@ -1,49 +1,38 @@
 {
-  "output_folder": "D:\\DATA_LLM\\SAMPLE_DATA\\filecat",
   "CODEX_EXE_PATH": null,
-  "folder_groups": [
-    {"name": "Family photos", "paths": [{"path": "./photos/family"}]},
-    {"name": "Food photos", "paths": [{"path": "./photos/food"}]},
-    {"name": "Game screenshots", "paths": [{"path": "./photos/games"}]}
-  ],
-  "tags": {"world of warcraft": ["wow"], "screenshot": [], "hamburger": []},
+  "folder_groups": [],
+  "llm": {
+    "default": "qwen3.5:9b",
+    "ollama_url": "http://127.0.0.1:11434",
+    "profiles": {
+      "qwen3.5:9b": {"backend": "ollama", "model": "qwen3.5:9b", "vision": true, "num_ctx": 8192},
+      "llama3.2-vision": {"backend": "ollama", "model": "llama3.2-vision", "vision": true},
+      "llama2-uncensored": {"backend": "ollama", "model": "llama2-uncensored", "vision": false},
+      "qwen3-vl:8b": {"backend": "ollama", "model": "qwen3-vl:8b", "vision": true},
+      "chatgpt": {"backend": "codex", "model": null}
+    }
+  },
+  "tags": {"photos": [], "screenshots": [], "medical": [], "docs": [], "misc": []},
   "classifiers": [
     {
-      "name": "image_tags",
+      "name": "file_category",
       "method": "llm",
       "version": 1,
-      "file_types": ["image"],
+      "file_types": ["*"],
       "initial_tagger": true,
-      "prompt_or_handler": "List short descriptive tags for the image. Use hamburger, screenshot, or world of warcraft when applicable. Return an empty tags list if no reliable tags can be assigned.",
+      "prompt_or_handler": "Choose one category: medical for health records or medical images, screenshots for screen or game captures, photos for camera photos, docs for documents and other written material, or misc if none applies. Separately provide 3 to 6 short, searchable descriptive tags when there is enough evidence. Describe visible subjects, objects, activities, setting or document topic. Use fewer tags when evidence is limited. Do not repeat the broad category or guess names, identities, diagnoses, or other unsupported details.",
       "output_schema": {
-        "type": "object", "properties": {"tags": {"type": "array", "items": {"type": "string"}}},
-        "required": ["tags"], "additionalProperties": false
-      }
-    },
-    {
-      "name": "hamburger_ingredients",
-      "method": "llm",
-      "version": 1,
-      "file_types": ["image"],
-      "required_tags": ["hamburger"],
-      "prompt_or_handler": "List only the ingredients clearly visible in the burger. Return status unknown and an empty list when uncertain.",
-      "output_schema": {
-        "type": "object", "properties": {
-          "status": {"type": "string", "enum": ["known", "unknown"]},
-          "ingredients": {"type": "array", "items": {"type": "string"}}
-        }, "required": ["status", "ingredients"], "additionalProperties": false
-      }
-    },
-    {
-      "name": "wow_screenshot_details",
-      "method": "llm",
-      "version": 1,
-      "file_types": ["image"],
-      "required_tags": ["screenshot", "world of warcraft"],
-      "prompt_or_handler": "Identify the World of Warcraft location shown in the screenshot. Use unknown for each uncertain field.",
-      "output_schema": {
-        "type": "object", "properties": {"zone": {"type": "string"}, "activity": {"type": "string"}},
-        "required": ["zone", "activity"], "additionalProperties": false
+        "type": "object",
+        "properties": {
+          "category": {"enum": ["photos", "screenshots", "medical", "docs", "misc"]},
+          "tags": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 48},
+            "maxItems": 6
+          }
+        },
+        "required": ["category", "tags"],
+        "additionalProperties": false
       }
     }
   ]
