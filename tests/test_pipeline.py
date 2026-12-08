@@ -17,7 +17,7 @@ from PIL import Image
 
 from filecat.__main__ import edit_tag, search
 from filecat.backends import BackendError, LLMSettings, Result, execute, llm_settings
-from filecat.catalog import configure, connect, groups, path_key, scan
+from filecat.catalog import SCHEMA_VERSION, configure, connect, groups, path_key, scan
 from filecat.images import image_sizes
 from filecat.locations import DEFAULT_CONFIG, PROJECT, output_folder, output_path, read_config
 from filecat.runner import run
@@ -155,7 +155,7 @@ class PipelineTests(unittest.TestCase):
             self.assertIsNone(migrated.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'file_thumbnail'"
             ).fetchone())
-            self.assertEqual(migrated.execute('PRAGMA user_version').fetchone()[0], 6)
+            self.assertEqual(migrated.execute('PRAGMA user_version').fetchone()[0], SCHEMA_VERSION)
 
     def test_wildcard_tagger_handles_new_types_and_preserves_exact_precedence(self):
         self.run_nightly()
@@ -189,6 +189,42 @@ class PipelineTests(unittest.TestCase):
         scan(self.db, groups(self.db, []))
         self.assertEqual(self.db.execute('SELECT count(*) FROM u_file_tags').fetchone()[0], 0)
 
+    def test_runner_finishes_pending_classifiers_for_each_file_in_order(self):
+        from threading import Event
+
+        self.config['classifiers'] = [
+            self.config['classifiers'][0],
+            dict(name='image_description', method='rule', version=1, file_types=['image'],
+                 prompt_or_handler='{"description":"sample"}', output_schema={'type':'object'}),
+            self.config['classifiers'][1],
+        ]
+        self.configure()
+        other = self.image.with_name('second.png')
+        with Image.new('RGB', (16, 16)) as fixture:
+            fixture.save(self.image)
+            fixture.save(other)
+        scan(self.db, groups(self.db, []))
+        cancel = Event()
+        saved = []
+
+        def progress(event):
+            if event['type'] == 'output_saved':
+                saved.append((event['file_id'], event['classifier']))
+                if len(saved) == 1:
+                    cancel.set()
+
+        run_ids = groups(self.db, [])
+        first = run(self.db, run_ids, 30, 10, 5, scan_first=False, cancel=cancel, progress=progress)
+        self.assertEqual(first['stop_reason'], 'cancelled')
+        first_file, name = saved[0]
+        self.assertEqual(name, 'tags')
+        second = run(self.db, run_ids, 30, 10, 5, scan_first=False, progress=progress)
+        self.assertEqual(second['outputs_saved'], 5)
+        self.assertEqual(saved[:3], [(first_file, name) for name in ('tags', 'image_description', 'details')])
+        second_file = saved[3][0]
+        self.assertNotEqual(first_file, second_file)
+        self.assertEqual(saved[3:], [(second_file, name) for name in ('tags', 'image_description', 'details')])
+
     def test_categories_and_image_descriptions_are_saved_separately(self):
         example = read_config(PROJECT / 'filecat.example.json')
         self.config['classifiers'] = example['classifiers']
@@ -207,11 +243,15 @@ class PipelineTests(unittest.TestCase):
             if job['name'] == 'HAS_TEXT':
                 self.assertEqual(job['file_type'], 'image')
                 return Result({'HAS_TEXT': 'Y'}, 'ollama')
+            if job['name'] == 'gettext':
+                self.assertEqual(job['file_type'], 'image')
+                self.assertIn('HAS_TEXT', self.current())
+                return Result({'text': 'DINNER\nMENU'}, 'ollama')
             category = 'photos' if job['file_type'] == 'image' else 'docs'
             return Result({'category': category, 'tags': ['Dinner table']}, 'ollama')
 
         with patch('filecat.runner.execute', side_effect=classify_fixture):
-            self.assertEqual(run(self.db, groups(self.db, []), 30, 10, 1, images=images)['outputs_saved'], 4)
+            self.assertEqual(run(self.db, groups(self.db, []), 30, 10, 1, images=images)['outputs_saved'], 5)
         self.assertEqual(len(search(self.db, ['photos', 'dinner table'])), 1)
         tags = self.db.execute('SELECT tags FROM u_file_tags WHERE filename = ?', (self.image.name,)).fetchone()['tags']
         self.assertEqual(json.loads(tags), ['dinner table', 'photos'])
@@ -219,6 +259,10 @@ class PipelineTests(unittest.TestCase):
             "SELECT output_json FROM current_classifier_output WHERE classifier_name = 'image_description'"
         ).fetchall()
         self.assertEqual(json.loads(description['output_json']), {'description': 'A plate on a dinner table.'})
+        text = self.db.execute(
+            "SELECT output_json FROM current_classifier_output WHERE classifier_name = 'gettext'"
+        ).fetchone()[0]
+        self.assertEqual(json.loads(text), {'text': 'DINNER\nMENU'})
         thumb, = self.db.execute('SELECT width, height, thumbnail, has_text FROM u_image_thumbnails').fetchall()
         self.assertEqual((thumb['width'], thumb['height'], thumb['has_text']), (128, 128, 'Y'))
         with Image.open(BytesIO(thumb['thumbnail'])) as preview:
@@ -235,8 +279,40 @@ class PipelineTests(unittest.TestCase):
         scan(self.db, groups(self.db, []), thumbnail_size=(40, 32))
         thumb = self.db.execute('SELECT thumbnail, has_text FROM u_image_thumbnails').fetchone()
         self.assertIsNone(thumb['has_text'])
+        self.assertNotIn('gettext', self.current())
         with Image.open(BytesIO(thumb['thumbnail'])) as preview:
             self.assertEqual((preview.size, preview.getpixel((20, 16))), ((40, 32), (0, 0, 255)))
+
+    def test_gettext_requires_current_positive_detection_even_on_explicit_reruns(self):
+        definitions = read_config(PROJECT / 'filecat.example.json')['classifiers']
+        self.config['classifiers'] = [item for item in definitions if item['name'] in ('HAS_TEXT', 'gettext')]
+        self.configure()
+        with Image.new('RGB', (16, 16)) as photo:
+            photo.save(self.image)
+        group_ids = groups(self.db, [])
+        scan(self.db, group_ids)
+        target = tuple(self.db.execute('''SELECT file_id, classifier_id FROM file, classifier
+                                         WHERE name='gettext' ''').fetchone())
+
+        def run_gettext():
+            with patch('filecat.runner.execute') as execute:
+                summary = run(self.db, group_ids, 10, 5, 5, scan_first=False, target=target)
+                execute.assert_not_called()
+                self.assertEqual(summary['outputs_saved'], 0)
+
+        run_gettext()
+        with patch('filecat.runner.execute', return_value=Result({'HAS_TEXT': 'N'}, 'ollama')) as execute:
+            self.assertEqual(self.run_nightly()['outputs_saved'], 1)
+            self.assertEqual(execute.call_args.args[0]['name'], 'HAS_TEXT')
+        run_gettext()
+        with patch('filecat.runner.execute', side_effect=[
+                Result({'HAS_TEXT': 'Y'}, 'ollama'), Result({'text': 'SAMPLE'}, 'ollama')]) as execute:
+            self.assertEqual(run(self.db, group_ids, 10, 5, 5, target=(target[0], None))['outputs_saved'], 2)
+            self.assertEqual([call.args[0]['name'] for call in execute.call_args_list], ['HAS_TEXT', 'gettext'])
+        self.config['classifiers'][0]['version'] += 1
+        self.configure()
+        run_gettext()
+        self.assertNotIn('gettext', self.current())
 
     def test_file_change_and_new_prompt_invalidate_automatic_tags(self):
         self.run_nightly()

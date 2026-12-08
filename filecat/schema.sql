@@ -126,6 +126,17 @@ WHERE f.is_present = 1 AND c.enabled = 1 AND c.current_version_id IS NOT NULL
       SELECT 1 FROM classifier_required_tag req WHERE req.classifier_id = c.classifier_id
         AND NOT EXISTS (SELECT 1 FROM effective_file_tag t
                         WHERE t.file_id = f.file_id AND t.tag_id = req.tag_id)
+  )
+  AND (c.name != 'gettext' OR (f.file_type = 'image' AND EXISTS (
+      SELECT 1 FROM classifier detector
+      JOIN file_type_classifier types ON types.classifier_id = detector.classifier_id
+      JOIN file_classifier_output result ON result.classifier_id = detector.classifier_id
+      WHERE detector.name = 'HAS_TEXT' AND detector.enabled = 1
+        AND types.file_type IN (f.file_type, '*')
+        AND result.file_id = f.file_id AND result.file_revision = f.file_revision
+        AND result.classifier_version_id = detector.current_version_id
+        AND json_extract(result.output_json, '$.HAS_TEXT') = 'Y'
+  ))
   );
 
 CREATE VIEW IF NOT EXISTS u_file_tags AS

@@ -6,6 +6,8 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+import signal
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
@@ -62,12 +64,17 @@ class Result:
     model: str | None = None
     tokens: int = 0
 
+    @property
+    def raw(self):
+        return getattr(self, '_raw', None)
+
 
 class BackendError(Exception):
-    def __init__(self, message, tokens=0, usage_limit=False):
+    def __init__(self, message, tokens=0, usage_limit=False, issue_type='provider_error'):
         super().__init__(message)
         self.tokens = tokens
         self.usage_limit = usage_limit
+        self.issue_type = issue_type
 
 
 def execute(job, timeout, output_dir=None, llm=None, image_size=ImageSizes().initial):
@@ -123,11 +130,16 @@ def image_input(job, size):
         raise BackendError(f'Cannot decode image {Path(job["path"]).name}') from exc
 
 
-def ollama(job, timeout, settings, image_size):
-    url = urlsplit(settings.ollama_url)
+def validate_ollama_url(value):
+    url = urlsplit(value)
     if (url.scheme != 'http' or url.hostname not in ('127.0.0.1', 'localhost', '::1')
             or url.path not in ('', '/') or url.username is not None or url.query or url.fragment):
-        raise BackendError('llm.ollama_url must be an HTTP URL on localhost')
+        raise ValueError('llm.ollama_url must be an HTTP URL on localhost')
+    return url
+
+
+def ollama(job, timeout, settings, image_size):
+    url = validate_ollama_url(settings.ollama_url)
     message = {'role': 'user', 'content': classification_prompt(job, 2048)}
     if settings.vision and job['file_type'] == 'image':
         message['images'] = [base64.b64encode(image_input(job, image_size)).decode('ascii')]
@@ -149,15 +161,20 @@ def ollama(job, timeout, settings, image_size):
                 raise BackendError(f'Ollama {settings.model} returned HTTP {response.status}: '
                                    f'{body[:500].decode("utf-8", errors="replace")}')
         data = json.loads(body)
+        if data['message'].get('refusal'):
+            raise BackendError('Provider refused the request', issue_type='refused')
         value = json.loads(data['message']['content'])
     except (OSError, HTTPException) as exc:
         raise BackendError(f'Ollama at {settings.ollama_url} could not classify with {settings.model}: {exc}') from exc
     except (ValueError, KeyError, TypeError) as exc:
-        raise BackendError(f'Ollama {settings.model} returned invalid structured output') from exc
+        raise BackendError(f'Ollama {settings.model} returned invalid structured output',
+                           issue_type='invalid_output') from exc
     finally:
         connection.close()
-    return Result(value, 'ollama', data.get('model') or settings.model,
-                  data.get('prompt_eval_count', 0) + data.get('eval_count', 0))
+    result = Result(value, 'ollama', data.get('model') or settings.model,
+                    data.get('prompt_eval_count', 0) + data.get('eval_count', 0))
+    result._raw = data['message']['content']
+    return result
 
 
 def codex(job, timeout, model, output_dir, codex_exe_path, image_size):
@@ -184,19 +201,61 @@ def codex(job, timeout, model, output_dir, codex_exe_path, image_size):
             preview.write_bytes(image_input(job, image_size))
             command += ['--image', str(preview)]
         env = dict(os.environ, TEMP=directory, TMP=directory, TMPDIR=directory)
-        process = subprocess.run(command, cwd=directory, env=env, input=prompt, capture_output=True,
-                                 encoding='utf-8', errors='replace', timeout=timeout, check=False)
+        options = dict(cwd=directory, env=env, encoding='utf-8', errors='replace')
+        check = job['check_time'] if 'check_time' in job.keys() else None
+        if check is None:
+            process = subprocess.run(command, input=prompt, capture_output=True, timeout=timeout, check=False, **options)
+        else:
+            process = cancellable_process(command, prompt, timeout, check, **options)
         tokens, reported_model, errors = codex_events(process.stdout)
         if process.returncode or not output.is_file():
             message = '\n'.join([*errors, process.stderr.strip()]).strip() or 'Codex produced no result'
             limited = bool(re.search(r'usage[ _-]+limit|quota[ _-]+exceeded|insufficient[ _-]+quota',
                                      message, re.IGNORECASE))
-            raise BackendError(message, tokens, limited)
+            refused = any('refusal' in error.lower() for error in errors)
+            raise BackendError(message, tokens, limited, 'refused' if refused else 'provider_error')
         try:
-            value = json.loads(output.read_text(encoding='utf-8'))
+            raw = output.read_text(encoding='utf-8')
+            value = json.loads(raw)
         except (OSError, ValueError) as exc:
-            raise BackendError(f'Could not read Codex JSON output: {exc}', tokens) from exc
-        return Result(value, 'codex', reported_model or model, tokens)
+            raise BackendError('Could not read Codex JSON output', tokens, issue_type='invalid_output') from exc
+        result = Result(value, 'codex', reported_model or model, tokens)
+        result._raw = raw
+        return result
+
+
+def cancellable_process(command, prompt, timeout, check, **options):
+    deadline = time.monotonic() + timeout
+    options.update(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if os.name == 'nt':
+        options['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    else:
+        options['start_new_session'] = True
+    with subprocess.Popen(command, **options) as process:
+        try:
+            while True:
+                check()
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    stdout, stderr = process.communicate(prompt, timeout=min(left, 0.25))
+                    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+                except subprocess.TimeoutExpired:
+                    prompt = None
+        except BaseException:
+            if os.name == 'nt':
+                subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'],
+                               capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, check=False)
+            else:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if process.poll() is None:
+                process.kill()
+            process.communicate()
+            raise
 
 
 def codex_events(stdout):

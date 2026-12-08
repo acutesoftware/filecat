@@ -1,6 +1,5 @@
 import argparse
 import json
-import logging
 import math
 import os
 import sqlite3
@@ -14,9 +13,11 @@ from jsonschema.exceptions import SchemaError, ValidationError
 
 from .backends import llm_settings
 from .catalog import configure, connect, groups, path_key, resolve_tag, scan, transaction
+from .desktop import effective_config, router
 from .images import image_sizes
 from .locations import DEFAULT_CONFIG, PROJECT, output_folder, output_path, read_config
-from .runner import run
+from .runner import run, run_command
+from .time_display import cli_times, configure_logging
 
 
 def positive_seconds(value):
@@ -54,6 +55,7 @@ def parser():
     outputs.add_argument('--path')
     outputs.add_argument('--classifier')
     commands.add_parser('runs', help='List nightly run summaries')
+    commands.add_parser('job', help='Run an enabled saved job').add_argument('id', type=int)
     test = commands.add_parser('test', help='Run the repository tests and save a report')
     test.add_argument('--live-ollama', action='store_true', help='Also classify a synthetic image with local Ollama')
     test.add_argument('--llm', help='Ollama profile for the live test (defaults to the configured profile)')
@@ -110,7 +112,7 @@ def dispatch(db, args, config_path, config, folder):
         configure(db, config_path, config)
         return {'configured': str(config_path)}
     if args.command == 'scan':
-        images = image_sizes(config)
+        images = image_sizes(effective_config(db, config))
         configure(db, config_path, config, if_unconfigured=True)
         return {'file_observations': scan(db, groups(db, args.group), output_dir=folder,
                                           thumbnail_size=images.thumbnail)}
@@ -118,11 +120,26 @@ def dispatch(db, args, config_path, config, folder):
         if args.batch_size < 1:
             raise ValueError('Batch size must be positive')
         llm = llm_settings(config, args.llm, args.model)
-        images = image_sizes(config)
+        images = image_sizes(effective_config(db, config))
         configure(db, config_path, config, if_unconfigured=True)
+        route = None
+        if db.execute('SELECT 1 FROM llm_provider LIMIT 1').fetchone():
+            override = None
+            if args.llm or args.model:
+                from .desktop import seed_providers
+                seed_providers(db, config)
+                name = args.llm or config.get('llm',{}).get('default','qwen3.5:9b')
+                row = db.execute('SELECT provider_id FROM llm_provider WHERE name=?',(name,)).fetchone()
+                override = row[0] if row else None
+            route = router(db,config,override,model=args.model)
         return run(db, groups(db, args.group), args.seconds, args.attempt_timeout,
                    args.batch_size, scan_first=not args.no_scan, output_dir=folder, llm=llm,
-                   reclassify=args.reclassify, images=images)
+                   reclassify=args.reclassify, images=images, route=route)
+    if args.command == 'job':
+        row = db.execute('SELECT * FROM saved_job WHERE saved_job_id=? AND enabled',(args.id,)).fetchone()
+        if row is None:
+            raise ValueError('Saved job is missing or disabled')
+        return run_command(db,config,folder,row['command_name'],json.loads(row['parameters_json']))
     if args.command == 'tag':
         edit_tag(db, args.action, args.path, args.name)
         return {'action': args.action, 'path': args.path, 'tag': args.name}
@@ -156,11 +173,10 @@ def main():
         if db_path == log_path:
             raise ValueError('SQLite database and log paths must differ')
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s',
-                            handlers=[logging.FileHandler(log_path, encoding='utf-8'), logging.StreamHandler()])
+        configure_logging(log_path, console=True)
         with closing(connect(db_path)) as db:
             result = dispatch(db, args, config_path, config, folder)
-        print(json.dumps(result, indent=2))
+        print(json.dumps(cli_times(result), indent=2))
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, SchemaError, ValidationError) as exc:
         cli.exit(1, f'filecat: {exc}\n')
     except KeyboardInterrupt:

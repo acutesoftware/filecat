@@ -1,2 +1,4 @@
 jsonschema>=4.18,<5
 Pillow>=12.3,<14
+PySide6>=6.8,<7
+tzdata

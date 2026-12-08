@@ -6,10 +6,12 @@ import time
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
+from jsonschema.exceptions import ValidationError
 
 from .backends import BackendError, execute
 from .catalog import encode, now, refresh_thumbnails, resolve_tag, scan, tag_key, transaction
 from .images import ImageSizes
+from .desktop import Blocked, effective_config, router
 
 
 LOG = logging.getLogger(__name__)
@@ -19,27 +21,74 @@ class TimeLimit(Exception):
     pass
 
 
-def batches(db, group_ids, initial, batch_size):
-    cursors = dict.fromkeys(group_ids, (0, 0))
-    attempted = set()
+class Cancelled(Exception):
+    pass
+
+
+def run_command(db, config, folder, name, parameters, cancel=None, progress=lambda event: None):
+    from .images import image_sizes
+
+    enabled = [row[0] for row in db.execute(
+        'SELECT group_id FROM folder_group WHERE enabled ORDER BY sort_order,group_id')]
+    group_ids = parameters.get('groups') or enabled
+    if set(group_ids) - set(enabled):
+        raise ValueError('The job refers to a missing or disabled folder group')
+    images = image_sizes(effective_config(db, config))
+
+    def check():
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+
+    if name in ('scan', 'refresh'):
+        return {'file_observations': scan(db, group_ids, check, folder, images.thumbnail, progress)}
+    if name not in ('pending', 'classify', 'review', 'classifier', 'reclassify'):
+        raise ValueError('Unknown job command')
+    target = (parameters.get('file'), parameters.get('classifier'))
+    minutes = parameters.get('minutes', 60)
+    if type(minutes) is not int or not 1 <= minutes <= 1440:
+        raise ValueError('Run duration must be 1 to 1440 minutes')
+    return run(db, group_ids, minutes*60, 180, 5, scan_first=name == 'classify',
+               output_dir=folder, images=images, cancel=cancel, progress=progress,
+               route=router(db, config, parameters.get('provider'), parameters.get('local_only', False)),
+               target=target if name == 'reclassify' or any(target) else None, review=name == 'review')
+
+
+def batches(db, group_ids, batch_size, target=None, review=False):
+    """Refresh eligibility after initial tags and after the image text check."""
+    cursors = dict.fromkeys(group_ids, 0)
+    visited = set()
+    source = 'eligible_classifier' if target or review else 'pending_classifier'
+    target_file, classifier = target or (None, None)
+    scope = '''(? IS NULL OR p.classifier_id = ?)
+        AND (NOT ? OR EXISTS(SELECT 1 FROM current_issue i WHERE i.file_id=p.file_id
+                            AND i.classifier_id=p.classifier_id))'''
+    args = (classifier, classifier, review)
     while cursors:
         for group_id, cursor in list(cursors.items()):
-            jobs = db.execute('''SELECT p.*, v.prompt_or_handler, v.output_schema_json
-                FROM pending_classifier p JOIN file_group g USING (file_id)
-                JOIN classifier_version v ON v.classifier_version_id = p.current_version_id
-                WHERE g.group_id = ? AND p.is_initial_tagger = ?
-                  AND (p.file_id, p.classifier_id) > (?, ?)
-                ORDER BY p.file_id, p.classifier_id LIMIT ?''',
-                (group_id, initial, *cursor, batch_size)).fetchall()
-            if len(jobs) < batch_size:
+            files = db.execute(f'''SELECT DISTINCT p.file_id
+                FROM {source} p JOIN file_group g USING (file_id)
+                WHERE g.group_id=? AND p.file_id>? AND (? IS NULL OR p.file_id=?) AND {scope}
+                ORDER BY p.file_id LIMIT ?''',
+                (group_id, cursor, target_file, target_file, *args, batch_size)).fetchall()
+            if len(files) < batch_size:
                 del cursors[group_id]
             else:
-                cursors[group_id] = jobs[-1]['file_id'], jobs[-1]['classifier_id']
-            for job in jobs:
-                key = job['file_id'], job['classifier_id']
-                if key not in attempted:
-                    attempted.add(key)
-                    yield job
+                cursors[group_id] = files[-1]['file_id']
+            for (file_id,) in files:
+                if file_id in visited:
+                    continue
+                visited.add(file_id)
+                for initial, transcription in ((True, False), (False, False), (False, True)):
+                    jobs = db.execute(f'''SELECT p.*, v.prompt_or_handler, v.output_schema_json,
+                        (SELECT root_path FROM folder_group_path root WHERE root.group_id=?
+                         AND substr(p.path,1,length(root.root_path))=root.root_path
+                         AND (root.recursive OR instr(substr(p.path,length(root.root_path)+1),'/')=0)
+                         ORDER BY length(root.root_path) DESC LIMIT 1) AS root
+                        FROM {source} p JOIN classifier_version v ON v.classifier_version_id=p.current_version_id
+                        WHERE p.file_id=? AND p.is_initial_tagger=? AND (p.name='gettext')=? AND {scope}
+                        ORDER BY (p.name='image_description') DESC, p.classifier_id''',
+                        (group_id, file_id, initial, transcription, *args)).fetchall()
+                    yield from jobs
 
 
 def verify_file(job):
@@ -48,7 +97,7 @@ def verify_file(job):
         raise ValueError('File changed since it was scanned')
 
 
-def save(db, job, result, run_id):
+def save(db, job, result, run_id, force=False):
     Draft202012Validator(json.loads(job['output_schema_json'])).validate(result.value)
     output = encode(result.value)
     initial = job['is_initial_tagger']
@@ -65,13 +114,14 @@ def save(db, job, result, run_id):
             tag_key(tag)
     with transaction(db):
         verify_file(job)
-        pending = db.execute('''SELECT 1 FROM pending_classifier WHERE file_id = ? AND classifier_id = ?
+        source = 'eligible_classifier' if force else 'pending_classifier'
+        pending = db.execute(f'''SELECT 1 FROM {source} WHERE file_id = ? AND classifier_id = ?
             AND file_revision = ? AND current_version_id = ? AND is_initial_tagger = ?''',
             (job['file_id'], job['classifier_id'], job['file_revision'], job['current_version_id'], initial)).fetchone()
         if not pending:
             db.execute('UPDATE classification_run SET reported_tokens = reported_tokens + ? WHERE run_id = ?',
                        (result.tokens, run_id))
-            return
+            return False
         if initial:
             db.execute("DELETE FROM file_tag WHERE file_id = ? AND source = 'llm'", (job['file_id'],))
             tag_ids = {resolve_tag(db, tag, create=True) for tag in tags}
@@ -87,20 +137,31 @@ def save(db, job, result, run_id):
              output, now(), result.backend, result.model, run_id))
         db.execute('''UPDATE classification_run SET outputs_saved = outputs_saved + 1,
             reported_tokens = reported_tokens + ? WHERE run_id = ?''', (result.tokens, run_id))
+        db.execute('''INSERT INTO run_provider_total VALUES (?,?,?,1,?)
+            ON CONFLICT(run_id,backend,model) DO UPDATE SET outputs=outputs+1,tokens=tokens+excluded.tokens''',
+                   (run_id, result.backend, result.model or '', result.tokens))
+        db.execute('UPDATE classification_issue SET resolved_at=? WHERE file_id=? AND classifier_id=?',
+                   (now(), job['file_id'], job['classifier_id']))
+    return True
 
 
 def run(db, group_ids, seconds, attempt_timeout, batch_size, scan_first=True, output_dir=None, llm=None,
-        reclassify=False, images=ImageSizes()):
+        reclassify=False, images=ImageSizes(), cancel=None, progress=lambda event: None,
+        route=None, target=None, review=False):
     deadline = time.perf_counter() + seconds
 
     def remaining():
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
         left = deadline - time.perf_counter()
         if left <= 0:
             raise TimeLimit()
         return left
 
     with db:
-        run_id = db.execute('INSERT INTO classification_run (started_at) VALUES (?)', (now(),)).lastrowid
+        started_at = now()
+        run_id = db.execute('INSERT INTO classification_run (started_at) VALUES (?)', (started_at,)).lastrowid
+    progress({'type': 'run_started', 'run_id': run_id, 'started_at': started_at})
     if group_ids:
         start = (run_id - 1) % len(group_ids)
         group_ids = group_ids[start:] + group_ids[:start]
@@ -108,8 +169,8 @@ def run(db, group_ids, seconds, attempt_timeout, batch_size, scan_first=True, ou
     files_requeued = 0
     try:
         if scan_first:
-            scan(db, group_ids, remaining, output_dir, thumbnail_size=images.thumbnail)
-        else:
+            scan(db, group_ids, remaining, output_dir, thumbnail_size=images.thumbnail, progress=progress)
+        elif not target and not review:
             refresh_thumbnails(db, group_ids, images.thumbnail, remaining)
         if reclassify:
             remaining()
@@ -120,9 +181,12 @@ def run(db, group_ids, seconds, attempt_timeout, batch_size, scan_first=True, ou
                         JOIN file_group g USING (file_id)
                         WHERE e.is_initial_tagger = 1 AND g.group_id IN (SELECT value FROM json_each(?))
                     )''', (json.dumps(group_ids),)).rowcount
-        reason = classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, output_dir, llm, images)
+        reason = classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, output_dir, llm, images,
+                          progress, route, target, review)
     except TimeLimit:
         reason = 'time_limit'
+    except Cancelled:
+        reason = 'cancelled'
     except KeyboardInterrupt:
         reason = 'interrupted'
         raise
@@ -133,34 +197,66 @@ def run(db, group_ids, seconds, attempt_timeout, batch_size, scan_first=True, ou
     summary = dict(db.execute('SELECT * FROM classification_run WHERE run_id = ?', (run_id,)).fetchone())
     if reclassify:
         summary['files_requeued'] = files_requeued
+    progress({'type': 'run_finished', **summary})
     return summary
 
 
-def classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, output_dir, llm, images):
-    for initial in (True, False):
-        remaining()
-        for job in batches(db, group_ids, initial, batch_size):
-            timeout = min(attempt_timeout, remaining())
-            result = None
-            try:
-                verify_file(job)
-                if (llm and llm.backend == 'ollama' and not llm.vision and job['method'] == 'llm'
-                        and job['file_type'] == 'image' and job['name'] in ('image_description', 'HAS_TEXT')):
-                    continue
-                image_size = images.describe if job['name'] == 'image_description' else images.initial
-                result = execute(job, timeout, output_dir=output_dir, llm=llm, image_size=image_size)
-                save(db, job, result, run_id)
-            except sqlite3.Error:
-                raise
-            except Exception as exc:
-                LOG.warning('%s failed for %s: %s', job['name'], job['path'], exc)
-                tokens = result.tokens if result else getattr(exc, 'tokens', 0)
-                with db:
-                    db.execute('''UPDATE classification_run SET failures = failures + 1,
-                        reported_tokens = reported_tokens + ? WHERE run_id = ?''', (tokens, run_id))
-                if isinstance(exc, BackendError) and exc.usage_limit:
-                    return 'codex_limit'
-                if isinstance(exc, subprocess.TimeoutExpired):
-                    remaining()
+def classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, output_dir, llm, images,
+             progress, route, target, review):
+    remaining()
+    for job in batches(db, group_ids, batch_size, target, review):
+        timeout = min(attempt_timeout, remaining())
+        result = None
+        provider_id = None
+        selected = llm
+        event = {'file_id': job['file_id'], 'classifier': job['name'], 'path': job['path'],
+                 'root': job['root'], 'run_id': run_id}
+        try:
+            verify_file(job)
+            if route:
+                provider_id, selected = route(job)
+                if provider_id is not None:
+                    event['provider'] = route.providers[provider_id][0]
+            if (selected and selected.backend == 'ollama' and not selected.vision and job['method'] == 'llm'
+                    and job['file_type'] == 'image' and job['name'] in ('image_description', 'HAS_TEXT', 'gettext')):
+                continue
+            if not target and not review and db.execute('''SELECT 1 FROM classification_issue
+                WHERE file_id=? AND classifier_id=? AND file_revision=? AND classifier_version_id=?
+                AND provider_id IS ? AND (issue_type='refused' OR
+                     (provider_id IS NOT NULL AND issue_type='invalid_output' AND resolved_at IS NULL))''',
+                (job['file_id'], job['classifier_id'], job['file_revision'], job['current_version_id'],
+                 provider_id)).fetchone():
+                continue
+            progress({'type': 'file_started', **event})
+            image_size = images.describe if job['name'] == 'image_description' else images.initial
+            result = execute(dict(job, check_time=remaining), timeout, output_dir=output_dir,
+                             llm=selected, image_size=image_size)
+            if save(db, job, result, run_id, bool(target or review)):
+                progress({'type': 'output_saved', **event})
+            else:
+                progress({'type': 'file_skipped', **event})
+        except (sqlite3.Error, Cancelled, TimeLimit):
+            raise
+        except Exception as exc:
+            kind = ('blocked' if isinstance(exc, Blocked) else 'invalid_output'
+                    if isinstance(exc, (ValidationError, ValueError)) else
+                    getattr(exc, 'issue_type', 'provider_error'))
+            message = str(exc) if isinstance(exc, Blocked) else f'{kind.replace("_", " ")} ({type(exc).__name__})'
+            LOG.warning('%s failed for %s: %s', job['name'], job['path'], message)
+            tokens = result.tokens if result else getattr(exc, 'tokens', 0)
+            with db:
+                db.execute('''INSERT INTO classification_issue(file_id,classifier_id,file_revision,
+                    classifier_version_id,provider_id,issue_type,message,created_at,run_id)
+                    VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET message=excluded.message,
+                    created_at=excluded.created_at,resolved_at=NULL,run_id=excluded.run_id''',
+                    (job['file_id'], job['classifier_id'], job['file_revision'], job['current_version_id'],
+                     provider_id, kind, message, now(), run_id))
+                db.execute('''UPDATE classification_run SET failures = failures + 1,
+                    reported_tokens = reported_tokens + ? WHERE run_id = ?''', (tokens, run_id))
+            progress({'type': 'warning', 'message': message, **event})
+            if isinstance(exc, BackendError) and exc.usage_limit:
+                return 'codex_limit'
+            if isinstance(exc, subprocess.TimeoutExpired):
+                remaining()
     remaining()
     return 'no_work'
