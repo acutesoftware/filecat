@@ -8,7 +8,7 @@ from unittest.mock import patch
 from threading import Event
 
 from PySide6.QtCore import QEventLoop, QSettings, QTimer
-from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLineEdit, QListWidget, QPushButton, QSpinBox
+from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLineEdit, QMessageBox, QPushButton
 
 from filecat.catalog import configure, groups, scan
 from filecat.desktop import seed_providers
@@ -20,6 +20,64 @@ from ui.workers import Commands
 
 
 class PageTests(unittest.TestCase):
+    def test_file_detail_reads_large_preview_in_worker_without_opening_original(self):
+        from PIL import Image
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root/'inputs'
+            source.mkdir()
+            with Image.new('RGB', (400, 200), 'red') as image:
+                image.save(source/'example.png')
+            context = Context(root/'test.sqlite3', {}, root, Commands())
+            with context.open() as db:
+                configure(db, root/'config.json', {'folder_groups':[{'name':'Images','paths':[{'path':'inputs'}]}]})
+                scan(db, groups(db, []))
+            window = MainWindow(context, QSettings(str(root/'prefs.ini'), QSettings.Format.IniFormat))
+            self.assertEqual(window.names, ['Home', 'Browse', 'Review', 'History', 'Setup'])
+            with patch('filecat.images.Image.open', side_effect=AssertionError('original image decode on GUI thread')):
+                window.open_issue(1)
+                self.assertTrue(window.detail.preview_pool.waitForDone(5000))
+            app.processEvents()
+            self.assertGreater(window.detail.preview.widget().pixmap().width(), 128)
+            window.close()
+
+    def test_setup_import_requires_preview_and_explicit_apply(self):
+        import json
+        from filecat.configuration import initialize_configuration
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            seed = root/'seed.json'
+            context = Context(root/'test.sqlite3', {}, root, Commands())
+            with context.open() as db:
+                initialize_configuration(db, seed, {})
+            seed.write_text(json.dumps({'folder_groups':[{'name':'Imported','paths':[{'path':'source'}]}]}),
+                            encoding='utf-8')
+            window = MainWindow(context, QSettings(str(root/'prefs.ini'), QSettings.Format.IniFormat))
+            window.nav.setCurrentRow(4)
+            window.setup.setCurrentIndex(5)
+            page = window.setup.currentWidget()
+            self.assertFalse(page.apply_button.isEnabled())
+            loop = QEventLoop()
+            context.commands.busy.connect(lambda active: None if active else loop.quit())
+            with patch('ui.config_page.QFileDialog.getOpenFileName', return_value=(str(seed),'JSON')):
+                page.preview()
+            QTimer.singleShot(5000, loop.quit)
+            loop.exec()
+            self.assertTrue(page.apply_button.isEnabled())
+            self.assertIn('Add folder groups', page.report.toPlainText())
+            self.assertEqual(context.query('SELECT name FROM folder_group'), [])
+            with patch('ui.config_page.QMessageBox.question', return_value=QMessageBox.StandardButton.Yes):
+                page.apply_button.click()
+            QTimer.singleShot(5000, loop.quit)
+            loop.exec()
+            self.assertEqual(context.query('SELECT name FROM folder_group'), [{'name':'Imported'}])
+            self.assertFalse(page.apply_button.isEnabled())
+            window.close()
+
     def test_dashboard_force_reclassify_confirms_and_reruns_current_results(self):
         from filecat.__main__ import edit_tag
         from filecat.runner import run_command
@@ -91,13 +149,8 @@ class PageTests(unittest.TestCase):
             loop = QEventLoop()
             context.commands.busy.connect(lambda active: None if active else loop.quit())
 
-            def confirm():
-                box = app.activeModalWidget().findChild(QDialogButtonBox)
-                box.button(QDialogButtonBox.StandardButton.Ok).click()
-
-            QTimer.singleShot(0, confirm)
             next(button for button in window.dashboard.findChildren(QPushButton)
-                 if button.text() == 'Classify for 60 minutes').click()
+                 if button.text() == 'Process new files').click()
             self.assertIsNotNone(context.commands.worker)
             QTimer.singleShot(5000, loop.quit)
             loop.exec()
@@ -169,20 +222,14 @@ class PageTests(unittest.TestCase):
                 progress({'type': 'file_started', **event})
                 if not release.wait(timeout=5):
                     raise RuntimeError('Test run was not released')
-                if name != 'pending' or parameters != {'groups': [2], 'minutes': 15, 'local_only': True}:
+                if name != 'pending' or parameters != {'groups': [1, 2], 'minutes': 15, 'local_only': True}:
                     raise ValueError('Wrong run options')
                 progress({'type': 'output_saved', **event})
                 return dict(run_id=1, stop_reason='no_work', outputs_saved=2, failures=0)
 
             context.commands.progress.connect(lambda event: file_seen.quit() if event['type'] == 'file_started' else None)
-            def accept_options():
-                dialog = app.activeModalWidget()
-                dialog.findChild(QListWidget).item(0).setSelected(False)
-                dialog.findChild(QSpinBox).setValue(15)
-                dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).click()
-
             with patch('ui.context.run_command', side_effect=local_run):
-                QTimer.singleShot(0, accept_options)
+                window.dashboard.minutes.setValue(15)
                 next(button for button in window.dashboard.findChildren(QPushButton)
                      if button.text() == 'Run local providers only').click()
                 try:
@@ -195,7 +242,8 @@ class PageTests(unittest.TestCase):
                     self.assertIn('Run 1 · Running', window.dashboard.live.text())
                     self.assertEqual(window.dashboard.activity.item(0, 1).text(), 'sample.png')
                     self.assertEqual(window.dashboard.activity.item(0, 3).text(), 'Running')
-                    window.nav.setCurrentRow(8)
+                    window.nav.setCurrentRow(4)
+                    window.setup.setCurrentIndex(4)
                     self.assertFalse(window.action_progress.isHidden())
                 finally:
                     release.set()
@@ -206,7 +254,7 @@ class PageTests(unittest.TestCase):
             self.assertIn('Run 1 · Finished', window.dashboard.live.text())
             self.assertEqual(window.dashboard.activity.item(0, 3).text(), 'Saved')
 
-            window.pages[8].save()
+            window.settings_page.save()
             QTimer.singleShot(6000, loop.quit)
             loop.exec()
             self.assertIn('Save settings · Completed', window.action_status.text())

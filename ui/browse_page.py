@@ -1,17 +1,34 @@
 import json
 from datetime import datetime, timedelta
-from pathlib import Path
-from hashlib import sha256
 
 from PySide6.QtCore import Qt, QSize, Signal
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QInputDialog, QLabel, QLineEdit,
-                               QListView, QMenu, QStackedWidget, QTableView)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QCompleter, QFormLayout,
+                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QMenu,
+                               QStackedWidget, QTableView, QVBoxLayout, QWidget)
 
 from filecat.__main__ import edit_tag
-from filecat.desktop import FILTER_TYPES, STATES, save_search, settings
+from filecat.desktop import FILTER_TYPES, save_search
 from filecat.time_display import ADELAIDE, modified_time
 from .models import CatalogueModel
-from .widgets import Page, actions, form_dialog, open_path
+from .widgets import Page, actions, open_path
+
+
+STATE_LABELS = {'current': 'Analysed', 'pending initial tags': 'Needs analysis',
+                'partly classified': 'More analysis available', 'review required': 'Needs attention',
+                'missing': 'Original missing'}
+FILTER_LABELS = {'all_tags': 'All these tags', 'any_tags': 'Any of these tags',
+                 'exclude_tags': 'Exclude these tags', 'modified_min': 'Modified from',
+                 'modified_max': 'Modified through', 'present': 'Present files only'}
+
+
+class TagCompleter(QCompleter):
+    def splitPath(self, path):
+        return [path.rsplit(',', 1)[-1].strip()]
+
+    def pathFromIndex(self, index):
+        segment, comma, _ = self.widget().text().rpartition(',')
+        value = super().pathFromIndex(index)
+        return f'{segment}, {value}' if comma else value
 
 
 class Browse(Page):
@@ -24,9 +41,13 @@ class Browse(Page):
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         self.layout.addWidget(self.summary)
-        actions(self.layout, Filters=self.filters, Clear=self.clear, Save_Search=self.save,
+        actions(self.layout, Filters=self.toggle_filters, Clear=self.clear, Save_Search=self.save,
                 Saved_Searches=self.load, Table=lambda: self.set_mode('table'),
                 Thumbnails=lambda: self.set_mode('thumbnails'))
+        self.filter_panel = QStackedWidget()
+        self.filter_panel.hide()
+        self.layout.addWidget(self.filter_panel)
+        self.fields = {}
         self.views = QStackedWidget()
         self.layout.addWidget(self.views)
         self.table_view = QTableView()
@@ -50,29 +71,37 @@ class Browse(Page):
 
     def set_mode(self, mode):
         self.mode = mode
+        changed = self.model.thumbnails != (mode == 'thumbnails')
         self.model.thumbnails = mode == 'thumbnails'
+        if changed:
+            self.model.reset()
         self.views.setCurrentIndex(int(self.model.thumbnails))
-        self.model.layoutChanged.emit()
 
     def apply(self, filters, mode=None):
+        if mode is not None or filters.get('file_type') == 'image':
+            self.mode = mode or 'thumbnails'
+            self.model.thumbnails = self.mode == 'thumbnails'
         self.model.reset(filters)
+        self.views.setCurrentIndex(int(self.model.thumbnails))
         self.summary.setText('  ·  '.join(f'{key.replace("_", " ")}: {value}' for key, value in filters.items())
                              or 'Present files · no additional filters')
-        if mode is not None or filters.get('file_type') == 'image':
-            self.set_mode(mode or 'thumbnails')
+        if not self.filter_panel.isHidden():
+            self.build_filters()
 
     def refresh(self):
-        with self.context.open() as db:
-            prefs = settings(db)
-        namespace = sha256(str(self.context.path).encode()).hexdigest()[:16]
-        self.model.cache = Path(prefs.get('cache_path', str(self.context.folder / 'thumbnails'))) / namespace
-        self.model.cache_limit = prefs.get('cache_mb', 64)*1024*1024
         self.apply(self.model.filters, self.mode)
 
     def clear(self):
         self.apply({}, 'table')
 
-    def filters(self):
+    def toggle_filters(self):
+        if self.filter_panel.isHidden():
+            self.build_filters()
+            self.filter_panel.show()
+        else:
+            self.filter_panel.hide()
+
+    def build_filters(self):
         current = self.model.filters
         fields = {}
         for key, kind in FILTER_TYPES.items():
@@ -81,7 +110,7 @@ class Browse(Page):
                 widget = QComboBox()
                 widget.addItem('Any', None)
                 choices = {
-                    'state': [(s, s) for s in STATES],
+                    'state': [(label, state) for state, label in STATE_LABELS.items()],
                     'provider': [(p,p) for p in ('ollama','codex','python','rule')],
                 }
                 if key == 'group':
@@ -106,14 +135,37 @@ class Browse(Page):
                 if key.startswith('modified_') and value is not None:
                     value = modified_time(value).date().isoformat()
                 widget = QLineEdit(str(value or ''))
+                if kind is list:
+                    names = [r['name'] for r in self.context.query(
+                        'SELECT tag_key AS name FROM tag UNION SELECT alias_key FROM tag_alias ORDER BY 1')]
+                    completer = TagCompleter(names, widget)
+                    completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+                    widget.setCompleter(completer)
                 if key.startswith('modified_'):
                     widget.setPlaceholderText('YYYY-MM-DD')
             fields[key] = widget
-        if not form_dialog(self, 'Browse filters', [(k.replace('_',' ').title(), w) for k,w in fields.items()]):
-            return
+        old = self.filter_panel.currentWidget()
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        columns = QHBoxLayout()
+        layout.addLayout(columns)
+        forms = (QFormLayout(), QFormLayout())
+        for form in forms:
+            columns.addLayout(form)
+        for index, (key, widget) in enumerate(fields.items()):
+            forms[index % 2].addRow(FILTER_LABELS.get(key, key.replace('_',' ').title()), widget)
+        actions(layout, Apply_Filters=self.apply_fields)
+        self.fields = fields
+        self.filter_panel.addWidget(content)
+        self.filter_panel.setCurrentWidget(content)
+        if old:
+            self.filter_panel.removeWidget(old)
+            old.deleteLater()
+
+    def apply_fields(self):
         try:
             filters = {}
-            for key, widget in fields.items():
+            for key, widget in self.fields.items():
                 if isinstance(widget, QComboBox):
                     value = widget.currentData()
                 elif isinstance(widget, QCheckBox):

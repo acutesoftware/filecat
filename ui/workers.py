@@ -1,9 +1,36 @@
 import logging
 from threading import Event
 
-from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThread, Signal
+from PySide6.QtGui import QImage, QImageReader
 
 from filecat.runner import Cancelled
+from filecat.images import stored_preview
+
+
+class PreviewSignals(QObject):
+    loaded = Signal(int, QImage)
+
+
+class PreviewLoader(QRunnable):
+    def __init__(self, request, row, folder, bounds):
+        super().__init__()
+        self.request, self.row, self.folder, self.bounds = request, row, folder, bounds
+        self.signals = PreviewSignals()
+
+    def run(self):
+        image = QImage()
+        try:
+            path = stored_preview(self.row, self.folder, self.bounds)
+            reader = QImageReader(str(path), b'jpeg')
+            dimensions = reader.size()
+            if dimensions.isValid() and dimensions.width() <= 9999 and dimensions.height() <= 9999:
+                dimensions.scale(QSize(540, 600), Qt.AspectRatioMode.KeepAspectRatio)
+                reader.setScaledSize(dimensions)
+                image = reader.read()
+        except (OSError, ValueError):
+            pass
+        self.signals.loaded.emit(self.request, image)
 
 
 class CommandThread(QThread):

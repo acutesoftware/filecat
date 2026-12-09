@@ -223,3 +223,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+previews/
+catalog-assets/
+.filecat-processing.lock

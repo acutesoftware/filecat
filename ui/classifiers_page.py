@@ -6,8 +6,9 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QLineEdit, QMe
 
 from filecat.backends import execute
 from filecat.catalog import encode, initial_versions, resolve_tag, transaction
-from filecat.desktop import router
-from filecat.runner import Cancelled, verify_file
+from filecat.desktop import router, settings
+from filecat.images import image_sizes
+from filecat.runner import Cancelled, check_image_preview, verify_file
 from .file_detail_page import choose_provider
 from .widgets import Page, actions, form_dialog, populate, show_json
 
@@ -220,7 +221,9 @@ class Classifiers(Page):
                 try:
                     verify_file(job)
                     _,llm = routing(job)
-                    result = execute(job,180,output_dir=self.context.folder,llm=llm)
+                    if job['method'] == 'llm' and job['file_type'] == 'image':
+                        check_image_preview(job, self.context.work_folder, image_sizes(settings(db).get('image_sizes', {})).initial)
+                    result = execute(job,180,output_dir=self.context.work_folder,llm=llm)
                     errors = [f'Invalid at {list(error.path)}' for error in
                               Draft202012Validator(draft['schema']).iter_errors(result.value)]
                     results.append({'file_id':file_id,'raw':result.raw or encode(result.value),

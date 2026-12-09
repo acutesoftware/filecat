@@ -2,11 +2,12 @@ import json
 
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (QDialog, QLabel, QListWidget, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-                               QSplitter,QStackedWidget,QHBoxLayout,QVBoxLayout,QWidget)
+                               QSplitter,QStackedWidget,QHBoxLayout,QTabWidget,QVBoxLayout,QWidget)
 
 from filecat.desktop import settings
 from .browse_page import Browse
 from .classifiers_page import Classifiers
+from .config_page import Configuration
 from .dashboard_page import Dashboard
 from .file_detail_page import FileDetail
 from .folders_page import Folders
@@ -17,8 +18,13 @@ from .settings_page import Settings
 from .tags_page import Tags
 
 
+class Setup(QTabWidget):
+    def refresh(self):
+        self.currentWidget().refresh()
+
+
 class MainWindow(QMainWindow):
-    names = ['Dashboard','Browse','Files','Jobs','Classifiers','Tags','Folders','Providers','Settings','Logs']
+    names = ['Home', 'Browse', 'Review', 'History', 'Setup']
 
     def __init__(self, context, preferences=None):
         super().__init__()
@@ -60,9 +66,16 @@ class MainWindow(QMainWindow):
         self.folders,self.tags = Folders(context),Tags(context)
         self.classifiers = Classifiers(context)
         self.dashboard = Dashboard(context)
-        self.pages = [self.dashboard,self.browse,self.browse,self.jobs,self.classifiers,self.tags,
-                      self.folders,Providers(context),Settings(context),self.logs]
-        for page in dict.fromkeys([*self.pages,self.detail]):
+        self.settings_page = Settings(context)
+        self.providers = Providers(context)
+        self.setup = Setup()
+        for label, page in [('Folders', self.folders), ('Providers', self.providers),
+                            ('Classifiers', self.classifiers), ('Tags', self.tags),
+                            ('Settings', self.settings_page), ('Import/Export', Configuration(context))]:
+            self.setup.addTab(page,label)
+        self.setup.currentChanged.connect(self.refresh)
+        self.pages = [self.dashboard,self.browse,self.logs,self.jobs,self.setup]
+        for page in [*self.pages,self.detail]:
             self.stack.addWidget(page)
         for key,page in [('detail',self.detail),('folders',self.folders),('classifiers',self.classifiers)]:
             split = self.prefs.value(f'{key}_split')
@@ -70,13 +83,17 @@ class MainWindow(QMainWindow):
                 page.splitter.restoreState(split)
         self.db_status = QLabel(str(context.path))
         self.status_provider = QLabel()
-        self.operation = QLabel('Ready')
+        self.operation = QLabel('Idle')
         self.last_error = QLabel()
         for label,width in [(self.db_status,360),(self.status_provider,180),(self.operation,260),(self.last_error,300)]:
             label.setTextFormat(Qt.TextFormat.PlainText)
             label.setMaximumWidth(width)
             self.statusBar().addWidget(label)
         self.db_status.setToolTip(str(context.path))
+        self.stop_operation = QPushButton('Stop')
+        self.stop_operation.hide()
+        self.stop_operation.clicked.connect(context.commands.stop)
+        self.statusBar().addPermanentWidget(self.stop_operation)
         self.nav.currentRowChanged.connect(self.navigate)
         self.browse.detail_requested.connect(self.show_detail)
         self.detail.back.connect(lambda: self.navigate(self.nav.currentRow()))
@@ -101,7 +118,7 @@ class MainWindow(QMainWindow):
             self.browse.apply(json.loads(self.prefs.value('filters','{}')),self.prefs.value('view',view))
         except ValueError:
             self.browse.clear()
-        self.nav.setCurrentRow(max(0,min(9,int(self.prefs.value('page',0)))))
+        self.nav.setCurrentRow(max(0,min(len(self.pages)-1,int(self.prefs.value('page_v05',0)))))
         self.update_provider()
 
     def navigate(self, index):
@@ -110,8 +127,6 @@ class MainWindow(QMainWindow):
         page = self.pages[index]
         self.title.setText(self.names[index])
         self.stack.setCurrentWidget(page)
-        if index == 2:
-            self.browse.set_mode('table')
         self.refresh()
 
     def refresh(self):
@@ -151,16 +166,20 @@ class MainWindow(QMainWindow):
 
     def show_run(self, run_id):
         self.logs.run.setText(str(run_id))
-        self.nav.setCurrentRow(9)
-        self.navigate(9)
+        self.logs.tabs.setCurrentIndex(0)
+        self.nav.setCurrentRow(2)
+        self.navigate(2)
 
     def busy(self, active):
-        self.operation.setText('Working' if active else 'Ready')
+        self.operation.setText('Starting' if active else 'Idle')
+        self.operation.setToolTip('')
+        self.stop_operation.setVisible(active)
+        self.stop_operation.setEnabled(active)
         self.update_action_progress()
         for button in self.stack.findChildren(QPushButton):
-            if button.text() in {'Scan all enabled folders', 'Classify for 60 minutes', 'Classify pending work',
+            if button.text() in {'Process new files', 'Scan folders only', 'Process pending classifications',
                                   'Run local providers only', 'Retry reviewable failures', 'Force Reclassify All',
-                                  'Test Draft', 'Test Text', 'Test Image',
+                                  'Rebuild missing previews', 'Test Draft', 'Test Text', 'Test Image',
                                   'Scan This Group', 'Retry', 'Retry With Provider'}:
                 button.setDisabled(active)
         if active:
@@ -187,13 +206,18 @@ class MainWindow(QMainWindow):
     def progress(self, event):
         if event['type']=='warning':
             self.failed(event['message'])
-        elif event['type']=='file_started':
+        elif event['type'] in ('scan_started','scan_progress','preview_started','file_started'):
             from pathlib import Path
-            self.operation.setText(f"{Path(event['path']).name} · {event['classifier']}")
+            state = {'scan_started':'Scanning','scan_progress':'Scanning',
+                     'preview_started':'Creating previews','file_started':'Classifying'}[event['type']]
+            detail = Path(event.get('path') or event['root']).name
+            if event.get('classifier'):
+                detail += f" · {event['classifier']}"
+            message = f'{state} · {detail}'
+            self.operation.setText(message)
+            self.operation.setToolTip(message)
             if event.get('provider'):
                 self.status_provider.setText(event['provider'])
-        elif event['type']=='scan_started':
-            self.operation.setText(f"Scanning {event['root']}")
         if (event['type'] in ('output_saved', 'warning') and self.stack.currentWidget() is self.detail
                 and event.get('file_id') == self.detail.file_id):
             self.refresh()
@@ -208,6 +232,7 @@ class MainWindow(QMainWindow):
         self.action_status.show()
 
     def stopping(self):
+        self.stop_operation.setEnabled(False)
         self.notice(f'{self.context.commands.label} · Stop requested. Waiting for the current operation to finish.')
 
     def completed(self,result):
@@ -224,6 +249,8 @@ class MainWindow(QMainWindow):
             status = f"Run {result['run_id']} · {outcome}. {saved} saved, {failures} failed."
         elif isinstance(result, dict) and 'file_observations' in result:
             status = f"Finished. {result['file_observations']} file observations."
+        elif isinstance(result, dict) and 'previews_generated' in result:
+            status = f"{result['previews_generated']} image assets updated, {result['preview_failures']} errors."
         elif isinstance(result, str):
             status = result.splitlines()[0]
         else:
@@ -267,7 +294,7 @@ class MainWindow(QMainWindow):
                     self.close()
             return
         self.prefs.setValue('geometry',self.saveGeometry())
-        self.prefs.setValue('page',self.nav.currentRow())
+        self.prefs.setValue('page_v05',self.nav.currentRow())
         self.prefs.setValue('filters',json.dumps(self.browse.model.filters))
         self.prefs.setValue('view',self.browse.mode)
         for key,page in [('detail',self.detail),('folders',self.folders),('classifiers',self.classifiers)]:

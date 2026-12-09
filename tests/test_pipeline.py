@@ -73,7 +73,7 @@ class PipelineTests(unittest.TestCase):
         self.config_path.write_text(json.dumps(self.config), encoding='utf-8')
         command = [sys.executable, '-B', '-m', 'filecat']
         options = {'cwd': PROJECT, 'capture_output': True, 'text': True}
-        subprocess.run([*command, 'configure', str(self.config_path)], check=True, **options)
+        subprocess.run([*command, 'configure', str(self.config_path), '--apply'], check=True, **options)
         command += ['--config', str(self.config_path)]
         folder = self.image.parent / 'outputs'
         self.assertTrue((folder / 'filecat.sqlite3').is_file())
@@ -88,7 +88,7 @@ class PipelineTests(unittest.TestCase):
         (inbox / 'notes.txt').write_text('A sample document.', encoding='utf-8')
         self.config['folder_groups'].append({'name': 'Inbox', 'paths': [{'path': 'pictures/outputs/inbox'}]})
         self.config_path.write_text(json.dumps(self.config), encoding='utf-8')
-        subprocess.run([*command, 'configure'], check=True, **options)
+        subprocess.run([*command, 'import-config', str(self.config_path), '--apply'], check=True, **options)
         scan_result = subprocess.run([*command, 'scan', '--group', 'Inbox'], check=True, **options)
         self.assertEqual(json.loads(scan_result.stdout), {'file_observations': 1})
         subprocess.run([*command, 'scan', '--group', 'Pictures'], check=True, **options)
@@ -237,9 +237,10 @@ class PipelineTests(unittest.TestCase):
         def classify_fixture(job, *args, **kwargs):
             if job['name'] == 'image_description':
                 self.assertEqual(job['file_type'], 'image')
-                self.assertEqual(kwargs['image_size'], (512, 400))
+                self.assertEqual((job['llm_preview_width'], job['llm_preview_height']), (960, 768))
                 return Result({'description': 'A plate on a dinner table.'}, 'ollama')
-            self.assertEqual(kwargs['image_size'], (960, 768))
+            if job['file_type'] == 'image':
+                self.assertEqual((job['llm_preview_width'], job['llm_preview_height']), (960, 768))
             if job['name'] == 'HAS_TEXT':
                 self.assertEqual(job['file_type'], 'image')
                 return Result({'HAS_TEXT': 'Y'}, 'ollama')
@@ -338,9 +339,11 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual((summary['outputs_saved'], summary['failures'], summary['reported_tokens']), (0, 1, 3))
         self.assertEqual(search(self.db, [])[0]['llm_tags_done'], 'N')
         with patch('filecat.runner.execute', side_effect=BackendError('usage limit', 5, True)):
-            summary = self.run_nightly()
+            self.assertEqual(self.run_nightly()['outputs_saved'], 0)
+            summary = run(self.db, groups(self.db, []), 30, 10, 1, scan_first=False, review=True)
         self.assertEqual((summary['stop_reason'], summary['reported_tokens']), ('codex_limit', 5))
-        self.assertEqual(self.run_nightly()['outputs_saved'], 2)
+        self.assertEqual(run(self.db, groups(self.db, []), 30, 10, 1, scan_first=False, review=True)['outputs_saved'], 1)
+        self.assertEqual(self.run_nightly()['outputs_saved'], 1)
 
     def test_deadline_leaves_work_for_next_run(self):
         with patch('filecat.runner.time.perf_counter', side_effect=[0, 2]):
@@ -355,14 +358,14 @@ class PipelineTests(unittest.TestCase):
     def test_codex_adapter_reads_structured_output_and_tokens(self):
         with Image.new('RGB', (1200, 800), 'red') as original:
             original.save(self.image)
-        job = self.ollama_job()
+        job = self.ollama_job(preview_size=(512, 512))
 
         def fake_codex(command, **options):
             self.assertEqual(command[0], sys.executable)
             output = Path(command[command.index('--output-last-message') + 1])
             output.write_text('{"tags":[]}', encoding='utf-8')
             preview_path = Path(command[command.index('--image') + 1])
-            self.assertEqual(preview_path.parent, output.parent)
+            self.assertEqual(preview_path, self.root / job['llm_preview_path'])
             with Image.open(preview_path) as preview:
                 self.assertEqual(preview.size, (512, 341))
             self.assertEqual(options['timeout'], 10)
@@ -373,15 +376,18 @@ class PipelineTests(unittest.TestCase):
 
         with patch.dict('os.environ', {'FILECAT_CODEX': 'codex'}), \
              patch('filecat.backends.subprocess.run', side_effect=fake_codex):
-            result = execute(job, timeout=10, output_dir=self.root, image_size=(512, 512),
+            result = execute(job, timeout=10, output_dir=self.root,
                              llm=LLMSettings('codex', 'example-model', codex_exe_path=sys.executable))
         self.assertEqual(result, Result({'tags': []}, 'codex', 'example-model', 12))
         with self.assertRaisesRegex(BackendError, 'CODEX_EXE_PATH was not found'):
-            execute(job, timeout=10, llm=LLMSettings('codex', None, codex_exe_path=str(self.root / 'missing.exe')))
+            execute(job, timeout=10, output_dir=self.root,
+                    llm=LLMSettings('codex', None, codex_exe_path=str(self.root / 'missing.exe')))
 
-    def ollama_job(self):
-        return {'method': 'llm', 'prompt_or_handler': 'Return {"tags":["photos"]}.', 'path': str(self.image),
-                'size_bytes': self.image.stat().st_size, 'file_type': 'image',
+    def ollama_job(self, preview_size=(1024,1024)):
+        from filecat.images import ImageSizes
+        scan(self.db, groups(self.db, []), sizes=ImageSizes(initial=preview_size))
+        row = dict(self.db.execute('SELECT * FROM file WHERE file_type=\'image\'').fetchone())
+        return {**row, 'method': 'llm', 'prompt_or_handler': 'Return {"tags":["photos"]}.',
                 'output_schema_json': json.dumps({'type': 'object', 'properties': {
                     'tags': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1}},
                     'required': ['tags'], 'additionalProperties': False})}
@@ -395,7 +401,7 @@ class PipelineTests(unittest.TestCase):
             response = connection.getresponse.return_value.__enter__.return_value
             response.status = 200
             response.read.return_value = b'{"message":{"content":"{\\"tags\\":[\\"photos\\"]}"}, "eval_count":7}'
-            result = execute(job, timeout=10)
+            result = execute(job, timeout=10, output_dir=self.root)
             method, route, body, _headers = connection.request.call_args.args
             request = json.loads(body)
             self.assertEqual((method, route, request['model']), ('POST', '/api/chat', 'qwen3.5:9b'))
@@ -408,11 +414,11 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(result, Result({'tags': ['photos']}, 'ollama', 'qwen3.5:9b', 7))
             settings = llm_settings({'llm': {'profiles': {'local': {'backend': 'ollama',
                                       'model': 'qwen3.5:9b', 'num_ctx': 12288}}}}, 'local')
-            execute(job, timeout=10, llm=settings)
+            execute(job, timeout=10, output_dir=self.root, llm=settings)
             self.assertEqual(json.loads(connection.request.call_args.args[2])['options']['num_ctx'], 12288)
             connection.request.side_effect = ConnectionRefusedError
-            with self.assertRaisesRegex(BackendError, 'could not classify'):
-                execute(job, timeout=10)
+            with self.assertRaisesRegex(BackendError, 'Could not connect'):
+                execute(job, timeout=10, output_dir=self.root)
             cloud.assert_not_called()
 
     @unittest.skipUnless(os.environ.get('FILECAT_LIVE_OLLAMA'), 'enable with filecat test --live-ollama')

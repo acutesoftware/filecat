@@ -1,4 +1,5 @@
 import json
+from hashlib import sha256
 from pathlib import Path
 
 from config import PROD_FOLDER
@@ -31,3 +32,14 @@ def output_path(folder, name):
     if path == folder or not path.is_relative_to(folder) or path.is_relative_to(PROJECT):
         raise ValueError(f'Output path must be inside {folder}: {name}')
     return path
+
+
+def catalog_assets_folder(folder, db_path):
+    """Give alternate catalogues their own fixed preview tree, since file IDs are local to SQLite."""
+    relative = db_path.relative_to(folder)
+    if relative.as_posix().lower() == 'filecat.sqlite3':
+        return folder
+    key = sha256(relative.as_posix().lower().encode('utf-8')).hexdigest()[:24]
+    assets = output_path(folder, f'catalog-assets/{key}')
+    assets.mkdir(parents=True, exist_ok=True)
+    return assets

@@ -2,7 +2,7 @@ import json
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QFormLayout, QLabel, QLineEdit, QListWidget, QSpinBox)
+                               QFormLayout, QLabel, QLineEdit, QListWidget, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 from filecat.catalog import encode, now, transaction
 from filecat.time_display import display_time
@@ -25,16 +25,21 @@ class Jobs(Page):
 
     def __init__(self, context):
         super().__init__(context)
-        self.layout.addWidget(QLabel('Saved jobs'))
-        self.jobs = self.table(['Saved job','Command','Enabled'])
-        self.buttons = actions(self.layout, New_Job=lambda: self.edit(True), Edit=self.edit,
+        self.tabs = QTabWidget()
+        self.layout.addWidget(self.tabs)
+        recent, reusable = QWidget(), QWidget()
+        self.tabs.addTab(recent, 'Classification runs')
+        self.tabs.addTab(reusable, 'Saved jobs')
+        runs = QVBoxLayout(recent)
+        jobs = QVBoxLayout(reusable)
+        self.jobs = self.table(['Saved job','Command','Enabled'], jobs)
+        self.buttons = actions(jobs, New_Job=lambda: self.edit(True), Edit=self.edit,
                 Run_Selected_Job=self.run_job, Stop=context.commands.stop,
                 Duplicate=lambda: self.edit(True,True), Disable=self.disable, Copy_CLI_Command=self.copy)
         self.status = QLabel('Use New Job to save a command or save and run it immediately.', wordWrap=True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
-        self.layout.addWidget(self.status)
-        self.layout.addWidget(QLabel('Recent classification runs'))
-        self.runs = self.table(['Run','Started','Seconds','Stop reason','Outputs','Failures','Tokens','Providers'])
+        jobs.addWidget(self.status)
+        self.runs = self.table(['Run','Started','Seconds','Stop reason','Outputs','Failures','Tokens','Providers'], runs)
         self.runs.cellDoubleClicked.connect(lambda row,_: self.run_log.emit(self.run_rows[row]['run_id']))
         self.rows,self.run_rows = [],[]
         self.selected_id = None

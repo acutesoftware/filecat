@@ -1,17 +1,19 @@
+import logging
+from collections import OrderedDict
 from pathlib import Path
+from time import perf_counter
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QApplication, QStyle
 
 from filecat.desktop import browse
-from filecat.images import resized_image
 from filecat.time_display import modified_time
 
 
 class CatalogueModel(QAbstractTableModel):
     columns = [('path', 'Path'), ('file_type', 'Type'), ('size_bytes', 'Bytes'),
-               ('modified_at', 'Modified'), ('llm_tags_done', 'Initial tags done'), ('tags', 'Tags')]
+               ('modified_at', 'Modified'), ('llm_tags_done', 'Analysis'), ('tags', 'Tags')]
 
     def __init__(self, context):
         super().__init__()
@@ -22,12 +24,12 @@ class CatalogueModel(QAbstractTableModel):
         self.descending = False
         self.more = True
         self.thumbnails = False
-        self.cache = None
-        self.cache_limit = 0
+        self.pixmaps = OrderedDict()
 
     def reset(self, filters=None):
         self.beginResetModel()
         self.rows.clear()
+        self.pixmaps.clear()
         if filters is not None:
             self.filters = filters
         self.more = True
@@ -50,8 +52,11 @@ class CatalogueModel(QAbstractTableModel):
     def fetchMore(self, parent=QModelIndex()):
         if not self.canFetchMore(parent):
             return
+        start = perf_counter()
         with self.context.open() as db:
-            rows = browse(db, self.filters, self.order, self.descending, len(self.rows))
+            rows = browse(db, self.filters, self.order, self.descending, len(self.rows),
+                          include_thumbnail=self.thumbnails)
+        logging.getLogger(__name__).debug('Browse fetched %s rows in %.1f ms', len(rows), (perf_counter()-start)*1000)
         self.more = len(rows) == 200
         if rows:
             self.beginInsertRows(QModelIndex(), len(self.rows), len(self.rows)+len(rows)-1)
@@ -79,37 +84,28 @@ class CatalogueModel(QAbstractTableModel):
             return modified_time(row[key]).strftime('%Y-%m-%d %H:%M:%S %Z')
         if key == 'path' and self.thumbnails:
             return Path(row[key]).name
+        if key == 'llm_tags_done':
+            return 'Original missing' if not row['is_present'] else (
+                'Analysed' if row[key] == 'Y' else 'Needs analysis')
         return row[key]
 
     def thumbnail(self, row):
-        missing = QApplication.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning)
-        if row['file_type'] != 'image' or not row['is_present']:
-            return missing if not row['is_present'] else QApplication.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon)
-        filename = f"{row['file_id']}-{row['file_revision']}.png"
-        try:
-            if not Path(row['path']).is_file():
-                return missing
-            cache = self.cache / filename if self.cache else None
-            pixmap = QPixmap(str(cache)) if cache and cache.is_file() else QPixmap()
-            if pixmap.isNull():
-                with self.context.open() as db:
-                    blob = db.execute('SELECT thumbnail FROM u_image_thumbnails WHERE file_id=?',
-                                      (row['file_id'],)).fetchone()
-                data = blob[0] if blob else resized_image(row['path'], (128,128), thumbnail=True)
-                pixmap.loadFromData(data)
-                if cache and len(data) <= self.cache_limit:
-                    cache.parent.mkdir(parents=True, exist_ok=True)
-                    cache.write_bytes(data)
-                    entries = sorted(((p.stat(), p) for p in cache.parent.glob('*.png')
-                                      if p.stem.replace('-', '').isdigit()),
-                                     key=lambda item: item[0].st_mtime_ns)
-                    total = sum(stat.st_size for stat, _ in entries)
-                    for stat, entry in entries:
-                        if total <= self.cache_limit:
-                            break
-                        entry.unlink()
-                        total -= stat.st_size
-            return pixmap.scaled(128,128,Qt.AspectRatioMode.KeepAspectRatio)
-        except (OSError, ValueError):
-            return missing
+        if row['is_present'] and row['file_type'] != 'image':
+            return QApplication.style().standardIcon(QStyle.StandardPixmap.SP_FileIcon)
+        data = row.get('thumbnail') if row['is_present'] else None
+        if data:
+            key = row['file_id'], row['file_revision']
+            pixmap = self.pixmaps.get(key)
+            if pixmap is None:
+                pixmap = QPixmap()
+                if pixmap.loadFromData(data, 'PNG'):
+                    pixmap = pixmap.scaled(128, 128, Qt.AspectRatioMode.KeepAspectRatio)
+                self.pixmaps[key] = pixmap
+                if len(self.pixmaps) > 256:
+                    self.pixmaps.popitem(last=False)
+            else:
+                self.pixmaps.move_to_end(key)
+            if not pixmap.isNull():
+                return pixmap
+        return QApplication.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxWarning)
 

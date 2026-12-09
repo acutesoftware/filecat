@@ -10,7 +10,7 @@ from PIL import Image
 
 from .backends import execute, llm_settings, validate_ollama_url
 from .catalog import connect, encode, now, path_key, resolve_tag, tag_key, transaction
-from .images import image_sizes
+from .images import preview_name, preview_path
 
 
 SORT = {'path': 'f.path', 'file_type': 'f.file_type', 'modified_at': 'f.modified_at',
@@ -45,7 +45,7 @@ def validate_filters(filters):
     return filters
 
 
-def browse(db, filters, sort='path', descending=False, offset=0, limit=200):
+def browse(db, filters, sort='path', descending=False, offset=0, limit=200, *, include_thumbnail=False):
     validate_filters(filters)
     if sort not in SORT:
         raise ValueError('Unsupported sort column')
@@ -86,8 +86,9 @@ def browse(db, filters, sort='path', descending=False, offset=0, limit=200):
             where.append(template.format(tags=tags))
             args.append(encode([resolve_tag(db, name) for name in filters[key]]))
     direction = 'DESC' if descending else 'ASC'
+    thumbnail = ', CASE WHEN f.thumbnail_revision=f.file_revision THEN f.thumbnail END AS thumbnail' if include_thumbnail else ''
     return [dict(row) for row in db.execute(f'''SELECT f.file_id,f.path,f.file_type,f.size_bytes,
-        f.modified_at,f.llm_tags_done,f.file_revision,f.is_present,
+        f.modified_at,f.llm_tags_done,f.file_revision,f.is_present{thumbnail},
         (SELECT group_concat(t.display_name, ', ') FROM effective_file_tag e JOIN tag t USING(tag_id)
          WHERE e.file_id=f.file_id) AS tags
         FROM file f WHERE {' AND '.join(where)} ORDER BY {SORT[sort]} {direction}, f.file_id
@@ -115,7 +116,7 @@ def write_settings(db, values):
 
 
 def effective_config(db, config):
-    return {**config, **settings(db).get('image_sizes', {})}
+    return settings(db).get('image_sizes', {})
 
 
 def provider_settings(config, name, profile):
@@ -124,9 +125,9 @@ def provider_settings(config, name, profile):
     if profile.get('ollama_url'):
         validate_ollama_url(profile['ollama_url'])
     llm = llm_settings({
-        **config, 'CODEX_EXE_PATH': profile.get('codex_exe_path', config.get('CODEX_EXE_PATH')),
+        'CODEX_EXE_PATH': profile.get('codex_exe_path'),
         'llm': {'profiles': {name: profile}, 'ollama_url': profile.get(
-            'ollama_url', config.get('llm', {}).get('ollama_url', 'http://127.0.0.1:11434'))},
+            'ollama_url', 'http://127.0.0.1:11434')},
     }, name)
     if llm.backend == 'ollama':
         validate_ollama_url(llm.ollama_url)
@@ -136,10 +137,15 @@ def provider_settings(config, name, profile):
 
 
 def seed_providers(db, config):
-    profiles = config.get('llm', {}).get('profiles', {'qwen3.5:9b': {'backend': 'ollama', 'model': 'qwen3.5:9b'}})
+    from .configuration import provider_snapshot
+    profiles, default = provider_snapshot(config)
     with db:
         for name, profile in profiles.items():
-            db.execute('INSERT OR IGNORE INTO llm_provider(name,profile_json) VALUES (?,?)', (name, encode(profile)))
+            db.execute('INSERT OR IGNORE INTO llm_provider(name,profile_json,enabled) VALUES (?,?,?)',
+                       (name, encode({k:v for k,v in profile.items() if k != 'enabled'}), profile['enabled']))
+        if default:
+            db.execute('''INSERT OR IGNORE INTO setting
+                SELECT 'default_provider', json_quote(provider_id) FROM llm_provider WHERE name=?''', (default,))
 
 
 class Blocked(ValueError):
@@ -148,33 +154,53 @@ class Blocked(ValueError):
 
 class Router:
     def __init__(self, db, config, default, override=None, local_only=False, model=None):
-        self.providers = {}
-        for row in db.execute('SELECT * FROM llm_provider'):
-            self.providers[row['provider_id']] = (row['name'], json.loads(row['profile_json']))
+        self.db = db
         self.config = config
         self.default = default
         self.override = override
         self.local_only = local_only
         self.model = model
-        self.roots = db.execute('''SELECT p.*,
+        self.load_policy()
+
+    def load_policy(self):
+        self.profiles = {}
+        self.providers = {}
+        for row in self.db.execute('SELECT * FROM llm_provider ORDER BY provider_id'):
+            profile = (row['name'], json.loads(row['profile_json']))
+            self.profiles[row['provider_id']] = profile
+            if row['enabled']:
+                self.providers[row['provider_id']] = profile
+        self.policy_roots = self.db.execute('''SELECT p.*,g.enabled,
             (coalesce(r.local_only,0) OR coalesce(gr.local_only,0)) AS local_only,
             coalesce(r.provider_id,gr.provider_id) AS provider_id
             FROM folder_group_path p JOIN folder_group g USING(group_id)
             LEFT JOIN folder_route r USING(group_id,root_path)
-            LEFT JOIN folder_group_route gr USING(group_id) WHERE g.enabled''').fetchall()
+            LEFT JOIN folder_group_route gr USING(group_id)''').fetchall()
+        self.scheduled_roots = [root for root in self.policy_roots if root['enabled']]
 
     def __call__(self, job):
         if job['method'] != 'llm':
             return None, None
-        matches = [r for r in self.roots if job['path'].startswith(r['root_path'])
-                   and (r['recursive'] or '/' not in job['path'][len(r['root_path']):])]
+        self.load_policy()
+        path = path_key(job['path'])
+        matches = []
+        for root in self.policy_roots:
+            prefix = root['root_path'].rstrip('/') + '/'
+            if path.startswith(prefix) and (root['recursive'] or '/' not in path[len(prefix):]):
+                matches.append(root)
         local = self.local_only or any(r['local_only'] for r in matches)
         overrides = [r for r in matches if r['provider_id'] is not None]
+        private_overrides = [r for r in overrides if r['local_only'] and
+                             self.profiles.get(r['provider_id'], ('', {}))[1].get('backend') == 'ollama']
+        if private_overrides:
+            overrides = private_overrides
         longest = max((len(r['root_path']) for r in overrides), default=0)
         explicit = {r['provider_id'] for r in overrides if len(r['root_path']) == longest}
-        if len(explicit) > 1 and self.override is None:
+        if len(explicit) > 1:
             raise Blocked('Conflicting equally specific provider overrides')
         selected = self.override or next(iter(explicit), None) or self.default
+        if local and self.override is not None and self.providers.get(selected, ('', {}))[1].get('backend') != 'ollama':
+            raise Blocked('This file is local-only. Choose a local provider.')
         fallback = self.override is None and not explicit and local
         candidates = [selected]
         if fallback:
@@ -200,10 +226,6 @@ class Router:
 
 def router(db, config, override=None, local_only=False, model=None):
     default = settings(db).get('default_provider')
-    if default is None:
-        name = config.get('llm', {}).get('default', 'qwen3.5:9b')
-        row = db.execute('SELECT provider_id FROM llm_provider WHERE name=?', (name,)).fetchone()
-        default = row[0] if row else None
     return Router(db, config, default, override, local_only, model)
 
 
@@ -236,15 +258,20 @@ def probe(config, name, profile, image, folder, check_time):
     with TemporaryDirectory(dir=folder) as temp:
         path = Path(temp) / ('sample.png' if image else 'sample.txt')
         if image:
+            relative = preview_name(1, 1)
+            preview = preview_path(temp, relative)
+            preview.parent.mkdir(parents=True)
             with Image.new('RGB', (48, 48), 'blue') as sample:
-                sample.save(path)
+                sample.save(preview, quality=85)
         else:
             path.write_text('The square is blue.', encoding='utf-8')
         job = {'path': str(path), 'file_type': 'image' if image else 'txt', 'method': 'llm',
-               'size_bytes': path.stat().st_size, 'prompt_or_handler': 'Return the color of the square.',
+               'size_bytes': (preview if image else path).stat().st_size, 'prompt_or_handler': 'Return the color of the square.',
                'output_schema_json': encode(schema), 'check_time': check_time}
+        if image:
+            job.update(file_id=1, file_revision=1, llm_preview_revision=1, llm_preview_path=relative)
         start = time.monotonic()
-        result = execute(job, 60, output_dir=folder, llm=llm)
+        result = execute(job, 60, output_dir=temp, llm=llm)
         Draft202012Validator(schema).validate(result.value)
         return f'{result.model or result.backend} in {time.monotonic()-start:.1f} seconds'
 

@@ -15,9 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from PIL import UnidentifiedImageError
-
-from .images import ImageSizes, resized_image
+from .images import stored_preview
 
 DEFAULT_OLLAMA_MODEL = 'qwen3.5:9b'
 DEFAULT_QWEN_CONTEXT = 8192
@@ -70,14 +68,15 @@ class Result:
 
 
 class BackendError(Exception):
-    def __init__(self, message, tokens=0, usage_limit=False, issue_type='provider_error'):
+    def __init__(self, message, tokens=0, usage_limit=False, issue_type='provider_error', *, safe_detail=None):
         super().__init__(message)
         self.tokens = tokens
         self.usage_limit = usage_limit
         self.issue_type = issue_type
+        self.safe_detail = safe_detail
 
 
-def execute(job, timeout, output_dir=None, llm=None, image_size=ImageSizes().initial):
+def execute(job, timeout, output_dir=None, llm=None):
     method = job['method']
     body = job['prompt_or_handler']
     if method == 'rule':
@@ -94,13 +93,14 @@ def execute(job, timeout, output_dir=None, llm=None, image_size=ImageSizes().ini
                                  cwd=output_dir, env=env,
                                  capture_output=True, encoding='utf-8', timeout=timeout, check=False)
         if process.returncode:
-            raise BackendError(process.stderr.strip() or 'Python handler failed')
+            raise BackendError('Python handler failed', safe_detail='Python handler failed')
         return Result(json.loads(process.stdout), 'python')
     llm = llm or LLMSettings()
+    preview = image_input(job, output_dir) if job['file_type'] == 'image' else None
     if llm.backend == 'ollama':
-        return ollama(job, timeout, llm, image_size)
+        return ollama(job, timeout, llm, preview)
     if llm.backend == 'codex':
-        return codex(job, timeout, llm.model, output_dir, llm.codex_exe_path, image_size)
+        return codex(job, timeout, llm.model, output_dir, llm.codex_exe_path, preview)
     raise BackendError(f'Unknown LLM backend: {llm.backend}')
 
 
@@ -123,11 +123,16 @@ def classification_prompt(job, text_bytes):
     return prompt
 
 
-def image_input(job, size):
+def image_input(job, folder):
     try:
-        return resized_image(job['path'], size)
-    except UnidentifiedImageError as exc:
-        raise BackendError(f'Cannot decode image {Path(job["path"]).name}') from exc
+        path = stored_preview(dict(job), folder)
+        with path.open('rb') as source:
+            if source.read(2) == b'\xff\xd8':
+                return path
+    except (KeyError, TypeError, ValueError, OSError):
+        pass
+    message = 'Image preview is unavailable for this file revision. Scan or rebuild previews.'
+    raise BackendError(message, issue_type='blocked', safe_detail=message)
 
 
 def validate_ollama_url(value):
@@ -138,11 +143,15 @@ def validate_ollama_url(value):
     return url
 
 
-def ollama(job, timeout, settings, image_size):
+def ollama(job, timeout, settings, preview):
     url = validate_ollama_url(settings.ollama_url)
     message = {'role': 'user', 'content': classification_prompt(job, 2048)}
-    if settings.vision and job['file_type'] == 'image':
-        message['images'] = [base64.b64encode(image_input(job, image_size)).decode('ascii')]
+    if settings.vision and preview:
+        try:
+            message['images'] = [base64.b64encode(preview.read_bytes()).decode('ascii')]
+        except OSError as exc:
+            message = 'Image preview could not be read. Scan or rebuild previews.'
+            raise BackendError(message, issue_type='blocked', safe_detail=message) from exc
     options = {'temperature': 0}
     num_ctx = settings.num_ctx
     if num_ctx is None and settings.model == DEFAULT_OLLAMA_MODEL:
@@ -158,14 +167,27 @@ def ollama(job, timeout, settings, image_size):
         with connection.getresponse() as response:
             body = response.read()
             if response.status != 200:
-                raise BackendError(f'Ollama {settings.model} returned HTTP {response.status}: '
-                                   f'{body[:500].decode("utf-8", errors="replace")}')
+                model = settings.model or ''
+                model = f' {model}' if re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}', model) else ''
+                error_body = body.lower()
+                suffix = ': model not found' if response.status == 404 and b'model' in error_body and b'not found' in error_body else ''
+                message = f'Ollama{model} returned HTTP {response.status}{suffix}'
+                raise BackendError(message, safe_detail=message)
         data = json.loads(body)
-        if data['message'].get('refusal'):
+        message = data['message']
+        if not isinstance(message, dict):
+            raise ValueError('Invalid Ollama response envelope')
+        if message.get('refusal'):
             raise BackendError('Provider refused the request', issue_type='refused')
-        value = json.loads(data['message']['content'])
+        value = json.loads(message['content'])
+    except TimeoutError as exc:
+        message = f'Provider timed out after {timeout:g} seconds'
+        raise BackendError(message, safe_detail=message) from exc
     except (OSError, HTTPException) as exc:
-        raise BackendError(f'Ollama at {settings.ollama_url} could not classify with {settings.model}: {exc}') from exc
+        address = url.netloc
+        suffix = ' (connection refused)' if isinstance(exc, ConnectionRefusedError) else ''
+        message = f'Could not connect to Ollama at {address}{suffix}'
+        raise BackendError(message, safe_detail=message) from exc
     except (ValueError, KeyError, TypeError) as exc:
         raise BackendError(f'Ollama {settings.model} returned invalid structured output',
                            issue_type='invalid_output') from exc
@@ -173,19 +195,20 @@ def ollama(job, timeout, settings, image_size):
         connection.close()
     result = Result(value, 'ollama', data.get('model') or settings.model,
                     data.get('prompt_eval_count', 0) + data.get('eval_count', 0))
-    result._raw = data['message']['content']
+    result._raw = message['content']
     return result
 
 
-def codex(job, timeout, model, output_dir, codex_exe_path, image_size):
+def codex(job, timeout, model, output_dir, codex_exe_path, preview):
     if codex_exe_path is not None:
         if not isinstance(codex_exe_path, str) or not Path(codex_exe_path).is_absolute():
-            raise BackendError('CODEX_EXE_PATH in the JSON config must be a full executable path')
+            raise BackendError('Codex executable must use an absolute path', safe_detail='Codex executable must use an absolute path')
         if not Path(codex_exe_path).is_file():
-            raise BackendError(f'Codex executable from CODEX_EXE_PATH was not found: {codex_exe_path}')
+            raise BackendError('The configured CODEX_EXE_PATH was not found', safe_detail='The configured Codex executable was not found')
     executable = codex_exe_path or os.environ.get('FILECAT_CODEX') or shutil.which('codex')
     if not executable:
-        raise BackendError('Codex CLI was not found. Set CODEX_EXE_PATH in the JSON config.')
+        message = 'Codex CLI was not found. Configure the executable in Setup.'
+        raise BackendError(message, safe_detail=message)
     with TemporaryDirectory(prefix='filecat-codex-', dir=output_dir) as directory:
         schema = Path(directory, 'schema.json')
         output = Path(directory, 'output.json')
@@ -196,9 +219,7 @@ def codex(job, timeout, model, output_dir, codex_exe_path, image_size):
         if model:
             command += ['--model', model]
         prompt = classification_prompt(job, 65536)
-        if job['file_type'] == 'image':
-            preview = Path(directory, 'preview.jpg')
-            preview.write_bytes(image_input(job, image_size))
+        if preview:
             command += ['--image', str(preview)]
         env = dict(os.environ, TEMP=directory, TMP=directory, TMPDIR=directory)
         options = dict(cwd=directory, env=env, encoding='utf-8', errors='replace')
@@ -213,7 +234,8 @@ def codex(job, timeout, model, output_dir, codex_exe_path, image_size):
             limited = bool(re.search(r'usage[ _-]+limit|quota[ _-]+exceeded|insufficient[ _-]+quota',
                                      message, re.IGNORECASE))
             refused = any('refusal' in error.lower() for error in errors)
-            raise BackendError(message, tokens, limited, 'refused' if refused else 'provider_error')
+            detail = 'Codex usage limit reached' if limited else 'Codex refused the request' if refused else 'Codex did not return a result'
+            raise BackendError(detail, tokens, limited, 'refused' if refused else 'provider_error', safe_detail=detail)
         try:
             raw = output.read_text(encoding='utf-8')
             value = json.loads(raw)

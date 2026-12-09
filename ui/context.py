@@ -13,6 +13,11 @@ class Context:
     folder: Path
     commands: object
     config_path: Path | None = None
+    asset_dir: Path | None = None
+
+    @property
+    def work_folder(self):
+        return self.asset_dir or self.folder
 
     def open(self):
         return closing(connect(self.path))
@@ -29,6 +34,7 @@ class Context:
 
     def operation(self, name, parameters):
         def command(db, cancel, emit):
-            return run_command(db,self.config,self.folder,name,parameters,cancel,emit)
+            options = {'exclude_output_dir': self.folder} if self.work_folder != self.folder else {}
+            return run_command(db,self.config,self.work_folder,name,parameters,cancel,emit,**options)
         return command
 

@@ -9,7 +9,7 @@ if not exist "%FILECAT_PROD%" mkdir "%FILECAT_PROD%" || goto failed
 if not exist "%FILECAT_PROD%\filecat.local.json" copy /-Y "filecat.example.json" "%FILECAT_PROD%\filecat.local.json" || goto failed
 if not exist "%FILECAT_PROD%\.venv\Scripts\python.exe" python -B -m venv "%FILECAT_PROD%\.venv" || goto failed
 "%FILECAT_PROD%\.venv\Scripts\python.exe" -B -m pip install -r requirements.txt || goto failed
-echo Edit "%FILECAT_PROD%\filecat.local.json", then run RUN.BAT configure or GUI.BAT.
+echo Start GUI.BAT and add folders in Setup. To replace live settings from JSON, use RUN.BAT import-config with --preview, then --apply.
 popd
 exit /b 0
 

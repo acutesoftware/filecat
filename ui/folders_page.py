@@ -139,7 +139,7 @@ class Folders(Page):
                         pass
                 except OSError:
                     report.append(f'{root} — missing or inaccessible')
-                overlaps = [p['root_path'] for p in routing.roots if
+                overlaps = [p['root_path'] for p in routing.policy_roots if
                             (p['group_id'],p['root_path']) != (row['group_id'],root)
                             and (root.startswith(p['root_path']) or p['root_path'].startswith(root))]
                 if overlaps:

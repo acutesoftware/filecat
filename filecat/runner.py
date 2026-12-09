@@ -9,9 +9,10 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 
 from .backends import BackendError, execute
-from .catalog import encode, now, refresh_thumbnails, resolve_tag, scan, tag_key, transaction
-from .images import ImageSizes
+from .catalog import asset_folder, cleanup_orphan_previews, encode, now, refresh_image_assets, resolve_tag, scan, tag_key, transaction
+from .images import ImageSizes, stored_preview
 from .desktop import Blocked, effective_config, router
+from .processing import processing_lock
 
 
 LOG = logging.getLogger(__name__)
@@ -25,7 +26,7 @@ class Cancelled(Exception):
     pass
 
 
-def run_command(db, config, folder, name, parameters, cancel=None, progress=lambda event: None):
+def run_command(db, config, folder, name, parameters, cancel=None, progress=lambda event: None, *, exclude_output_dir=None):
     from .images import image_sizes
 
     enabled = [row[0] for row in db.execute(
@@ -40,7 +41,16 @@ def run_command(db, config, folder, name, parameters, cancel=None, progress=lamb
             raise Cancelled()
 
     if name in ('scan', 'refresh'):
-        return {'file_observations': scan(db, group_ids, check, folder, images.thumbnail, progress)}
+        with processing_lock(folder):
+            return {'file_observations': scan(db, group_ids, check, folder, progress=progress, sizes=images,
+                                              exclude_output_dir=exclude_output_dir)}
+    if name == 'previews':
+        with processing_lock(folder):
+            tally = refresh_image_assets(db, group_ids, images, check, folder, progress,
+                                         retry_failed=parameters.get('retry_failed', False), file_id=parameters.get('file'))
+            if parameters.get('clean_orphans'):
+                tally['orphan_previews_removed'] = cleanup_orphan_previews(db, folder, check)
+            return tally
     if name not in ('pending', 'classify', 'review', 'classifier', 'reclassify'):
         raise ValueError('Unknown job command')
     target = (parameters.get('file'), parameters.get('classifier'))
@@ -50,7 +60,8 @@ def run_command(db, config, folder, name, parameters, cancel=None, progress=lamb
     return run(db, group_ids, minutes*60, 180, 5, scan_first=name == 'classify',
                output_dir=folder, images=images, cancel=cancel, progress=progress,
                route=router(db, config, parameters.get('provider'), parameters.get('local_only', False)),
-               target=target if name == 'reclassify' or any(target) else None, review=name == 'review')
+               target=target if name == 'reclassify' or any(target) else None, review=name == 'review',
+               exclude_output_dir=exclude_output_dir)
 
 
 def batches(db, group_ids, batch_size, target=None, review=False):
@@ -80,11 +91,14 @@ def batches(db, group_ids, batch_size, target=None, review=False):
                 visited.add(file_id)
                 for initial, transcription in ((True, False), (False, False), (False, True)):
                     jobs = db.execute(f'''SELECT p.*, v.prompt_or_handler, v.output_schema_json,
+                        f.llm_preview_path,f.llm_preview_width,f.llm_preview_height,
+                        f.llm_preview_revision,f.preview_error_revision,
                         (SELECT root_path FROM folder_group_path root WHERE root.group_id=?
                          AND substr(p.path,1,length(root.root_path))=root.root_path
                          AND (root.recursive OR instr(substr(p.path,length(root.root_path)+1),'/')=0)
                          ORDER BY length(root.root_path) DESC LIMIT 1) AS root
-                        FROM {source} p JOIN classifier_version v ON v.classifier_version_id=p.current_version_id
+                        FROM {source} p JOIN file f USING(file_id)
+                        JOIN classifier_version v ON v.classifier_version_id=p.current_version_id
                         WHERE p.file_id=? AND p.is_initial_tagger=? AND (p.name='gettext')=? AND {scope}
                         ORDER BY (p.name='image_description') DESC, p.classifier_id''',
                         (group_id, file_id, initial, transcription, *args)).fetchall()
@@ -94,7 +108,7 @@ def batches(db, group_ids, batch_size, target=None, review=False):
 def verify_file(job):
     stat = Path(job['path']).stat()
     if (stat.st_size, stat.st_mtime_ns) != (job['size_bytes'], job['modified_at']):
-        raise ValueError('File changed since it was scanned')
+        raise Blocked('Original file changed since it was scanned. Scan the folder again.')
 
 
 def save(db, job, result, run_id, force=False):
@@ -147,7 +161,16 @@ def save(db, job, result, run_id, force=False):
 
 def run(db, group_ids, seconds, attempt_timeout, batch_size, scan_first=True, output_dir=None, llm=None,
         reclassify=False, images=ImageSizes(), cancel=None, progress=lambda event: None,
-        route=None, target=None, review=False):
+        route=None, target=None, review=False, exclude_output_dir=None):
+    with processing_lock(asset_folder(db, output_dir)):
+        if route is None and db.execute('SELECT 1 FROM folder_route UNION ALL SELECT 1 FROM folder_group_route LIMIT 1').fetchone():
+            route = router(db, {})
+        return run_locked(db, group_ids, seconds, attempt_timeout, batch_size, scan_first, output_dir,
+                          llm, reclassify, images, cancel, progress, route, target, review, exclude_output_dir)
+
+
+def run_locked(db, group_ids, seconds, attempt_timeout, batch_size, scan_first, output_dir, llm,
+               reclassify, images, cancel, progress, route, target, review, exclude_output_dir):
     deadline = time.perf_counter() + seconds
 
     def remaining():
@@ -169,9 +192,8 @@ def run(db, group_ids, seconds, attempt_timeout, batch_size, scan_first=True, ou
     files_requeued = 0
     try:
         if scan_first:
-            scan(db, group_ids, remaining, output_dir, thumbnail_size=images.thumbnail, progress=progress)
-        elif not target and not review:
-            refresh_thumbnails(db, group_ids, images.thumbnail, remaining)
+            scan(db, group_ids, remaining, output_dir, progress=progress, sizes=images,
+                 exclude_output_dir=exclude_output_dir)
         if reclassify:
             remaining()
             with transaction(db):
@@ -203,6 +225,7 @@ def run(db, group_ids, seconds, attempt_timeout, batch_size, scan_first=True, ou
 
 def classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, output_dir, llm, images,
              progress, route, target, review):
+    preview_folder = asset_folder(db, output_dir)
     remaining()
     for job in batches(db, group_ids, batch_size, target, review):
         timeout = min(attempt_timeout, remaining())
@@ -222,15 +245,15 @@ def classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, outp
                 continue
             if not target and not review and db.execute('''SELECT 1 FROM classification_issue
                 WHERE file_id=? AND classifier_id=? AND file_revision=? AND classifier_version_id=?
-                AND provider_id IS ? AND (issue_type='refused' OR
-                     (provider_id IS NOT NULL AND issue_type='invalid_output' AND resolved_at IS NULL))''',
+                AND provider_id IS ? AND issue_type IN ('refused','invalid_output')''',
                 (job['file_id'], job['classifier_id'], job['file_revision'], job['current_version_id'],
                  provider_id)).fetchone():
                 continue
+            if job['method'] == 'llm' and job['file_type'] == 'image':
+                check_image_preview(dict(job), preview_folder, images.initial)
             progress({'type': 'file_started', **event})
-            image_size = images.describe if job['name'] == 'image_description' else images.initial
-            result = execute(dict(job, check_time=remaining), timeout, output_dir=output_dir,
-                             llm=selected, image_size=image_size)
+            work_folder = preview_folder if job['method'] == 'llm' and job['file_type'] == 'image' else output_dir
+            result = execute(dict(job, check_time=remaining), timeout, output_dir=work_folder, llm=selected)
             if save(db, job, result, run_id, bool(target or review)):
                 progress({'type': 'output_saved', **event})
             else:
@@ -241,8 +264,8 @@ def classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, outp
             kind = ('blocked' if isinstance(exc, Blocked) else 'invalid_output'
                     if isinstance(exc, (ValidationError, ValueError)) else
                     getattr(exc, 'issue_type', 'provider_error'))
-            message = str(exc) if isinstance(exc, Blocked) else f'{kind.replace("_", " ")} ({type(exc).__name__})'
-            LOG.warning('%s failed for %s: %s', job['name'], job['path'], message)
+            message = safe_issue_message(exc)
+            LOG.warning('FileCat issue: %s failed for %s: %s', job['name'], job['path'], message)
             tokens = result.tokens if result else getattr(exc, 'tokens', 0)
             with db:
                 db.execute('''INSERT INTO classification_issue(file_id,classifier_id,file_revision,
@@ -260,3 +283,36 @@ def classify(db, run_id, group_ids, remaining, attempt_timeout, batch_size, outp
                 remaining()
     remaining()
     return 'no_work'
+
+
+def check_image_preview(job, folder, bounds):
+    try:
+        if stored_preview(job, folder, bounds).is_file():
+            return
+    except (OSError, ValueError):
+        pass
+    if job.get('preview_error_revision') == job['file_revision']:
+        raise Blocked('Image preview generation failed. Use Retry image preview.')
+    raise Blocked('Image preview is unavailable for this file revision. Scan or rebuild previews.')
+
+
+def safe_issue_message(exc):
+    """Use known-safe summaries only. Never interpolate raw provider or validation output."""
+    if isinstance(exc, Blocked):
+        message = str(exc)
+    elif isinstance(exc, subprocess.TimeoutExpired):
+        message = f'Provider timed out after {exc.timeout:g} seconds'
+    elif isinstance(exc, BackendError) and exc.usage_limit:
+        message = 'Codex usage limit reached'
+    elif isinstance(exc, BackendError) and exc.safe_detail:
+        message = exc.safe_detail
+    elif isinstance(exc, BackendError) and exc.issue_type == 'refused':
+        message = 'Provider refused the request'
+    elif isinstance(exc, (ValidationError, ValueError)) or (
+            isinstance(exc, BackendError) and exc.issue_type == 'invalid_output'):
+        message = 'Provider returned invalid structured output'
+    elif isinstance(exc, FileNotFoundError):
+        message = 'Original file is missing. Scan the folder again.'
+    else:
+        message = f'Classification failed ({type(exc).__name__})'
+    return ' '.join(''.join(char if char.isprintable() else ' ' for char in message).split())[:500]

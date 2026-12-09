@@ -7,15 +7,14 @@ From PowerShell on Windows with Python 3.12 or later:
 ```powershell
 .\INSTALL.BAT
 .\GUI.BAT
-# Edit filecat.local.json in the folder named by PROD_FOLDER in config.py.
-.\RUN.BAT configure
-.\RUN.BAT test --live-ollama
+# Add folders in Setup, then select Process new files in Home.
+.\RUN.BAT test
 .\RUN.BAT run
 .\RUN.BAT search --tag photos
 ```
 
-The production JSON, SQLite catalog, logs, test reports, and Python environment live outside the checkout. See the [admin guide](docs/filecat_admin.md) for setup, models, and database creation, and the [user guide](docs/filecat_user_guide.md) for folder groups, categories, search, and command-line options.
+The SQLite catalogue owns live settings. `filecat.local.json` seeds a new catalogue. Import later JSON changes explicitly through **Setup → Import/Export** or `RUN.BAT import-config PATH --preview` followed by `--apply`. See the [admin guide](docs/filecat_admin.md) and [user guide](docs/filecat_user_guide.md).
 
 Each `PROD_FOLDER` has its own Python environment. After switching folders, run `.\INSTALL.BAT` to install or refresh that folder's dependencies before starting `.\GUI.BAT`.
 
-For the optional Codex backend, use `(Get-Command codex.exe -CommandType Application).Source` in PowerShell to find the executable. Save that path as `CODEX_EXE_PATH` in the production JSON, then select `--llm chatgpt` when you want to use it.
+For the optional Codex backend, use `(Get-Command codex.exe -CommandType Application).Source` in PowerShell to find the executable. Save the path under **Setup → Providers**, then select that provider when you want to use it.

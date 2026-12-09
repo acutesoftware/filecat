@@ -11,7 +11,7 @@ from .widgets import Page, actions, form_dialog, populate
 class Providers(Page):
     def __init__(self, context):
         super().__init__(context)
-        self.list = self.table(['Name', 'Backend', 'Route', 'Model', 'Vision'])
+        self.list = self.table(['Name', 'Backend', 'Route', 'Model', 'Vision', 'Enabled'])
         actions(self.layout, New=lambda: self.edit(True), Edit=self.edit,
                 Test_Text=lambda: self.test(False), Test_Image=lambda: self.test(True))
         self.rows = []
@@ -23,7 +23,7 @@ class Providers(Page):
             row.setdefault('model', None)
             row.setdefault('vision', True)
             row['route'] = 'Local' if row['backend'] == 'ollama' else 'Cloud'
-        populate(self.list, self.rows, ('name','backend','route','model','vision'))
+        populate(self.list, self.rows, ('name','backend','route','model','vision','enabled'))
 
     def selected(self):
         index = self.list.currentRow()
@@ -42,10 +42,12 @@ class Providers(Page):
         url.setPlaceholderText('http://127.0.0.1:11434')
         exe = QLineEdit(row.get('codex_exe_path') or '')
         vision = QCheckBox(checked=row.get('vision', True))
+        enabled = QCheckBox(checked=bool(row.get('enabled', 1)))
         ctx = QSpinBox(maximum=1000000)
         ctx.setValue(row.get('num_ctx') or 0)
         if form_dialog(self, 'Provider profile', [('Name',name),('Backend',backend),('Model',model),
-                       ('Ollama URL',url),('Codex executable',exe),('Image support',vision),('Context size',ctx)]):
+                       ('Ollama URL',url),('Codex executable',exe),('Image support',vision),
+                       ('Context size',ctx),('Enabled',enabled)]):
             profile = {'backend': backend.currentText(), 'model': model.text().strip() or None,
                        'vision': vision.isChecked()}
             for key, field in [('ollama_url',url),('codex_exe_path',exe)]:
@@ -54,6 +56,7 @@ class Providers(Page):
             if ctx.value():
                 profile['num_ctx'] = ctx.value()
             value = name.text().strip()
+            active = enabled.isChecked()
             try:
                 if not value:
                     raise ValueError('Enter a provider name')
@@ -63,10 +66,14 @@ class Providers(Page):
             def save(db, *_):
                 with db:
                     if new:
-                        db.execute('INSERT INTO llm_provider(name,profile_json) VALUES (?,?)', (value,encode(profile)))
+                        db.execute('INSERT INTO llm_provider(name,profile_json,enabled) VALUES (?,?,?)',
+                                   (value,encode(profile),active))
                     else:
-                        db.execute('UPDATE llm_provider SET name=?,profile_json=? WHERE provider_id=?',
-                                   (value,encode(profile),row['provider_id']))
+                        db.execute('UPDATE llm_provider SET name=?,profile_json=?,enabled=? WHERE provider_id=?',
+                                   (value,encode(profile),active,row['provider_id']))
+                        if not active:
+                            db.execute("UPDATE setting SET value_json='null' WHERE key='default_provider' AND value_json=?",
+                                       (str(row['provider_id']),))
             self.task(save, label=f'Save provider {value}')
 
     def test(self, image):

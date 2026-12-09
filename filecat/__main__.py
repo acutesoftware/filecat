@@ -11,12 +11,13 @@ from tempfile import NamedTemporaryFile
 
 from jsonschema.exceptions import SchemaError, ValidationError
 
-from .backends import llm_settings
-from .catalog import configure, connect, groups, path_key, resolve_tag, scan, transaction
+from .catalog import connect, groups, path_key, resolve_tag, scan, transaction
+from .configuration import export_to, import_snapshot, initialize_configuration, preview_import
 from .desktop import effective_config, router
 from .images import image_sizes
-from .locations import DEFAULT_CONFIG, PROJECT, output_folder, output_path, read_config
+from .locations import DEFAULT_CONFIG, PROJECT, catalog_assets_folder, output_folder, output_path, read_config
 from .runner import run, run_command
+from .processing import processing_lock
 from .time_display import cli_times, configure_logging
 
 
@@ -32,8 +33,19 @@ def parser():
     cli.add_argument('--config', type=Path, default=DEFAULT_CONFIG, help='JSON configuration for this command')
     cli.add_argument('--db', default='filecat.sqlite3', help='SQLite path inside the configured output folder')
     commands = cli.add_subparsers(dest='command', required=True)
-    config = commands.add_parser('configure', help='Apply a JSON configuration snapshot')
+    config = commands.add_parser('configure', help='Deprecated configuration import preview')
     config.add_argument('snapshot', type=Path, nargs='?')
+    config.add_argument('--apply', action='store_true')
+    incoming = commands.add_parser('import-config', help='Preview or apply a configuration snapshot')
+    incoming.add_argument('snapshot', type=Path)
+    mode = incoming.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--preview', action='store_true')
+    mode.add_argument('--apply', action='store_true')
+    commands.add_parser('export-config', help='Export the live configuration').add_argument('--output', type=Path, required=True)
+    previews = commands.add_parser('previews', help='Rebuild missing or stale image previews')
+    previews.add_argument('--group', action='append', default=[])
+    previews.add_argument('--retry-failed', action='store_true')
+    previews.add_argument('--clean-orphans', action='store_true', help='Remove unreferenced managed JPEG files')
     scan_parser = commands.add_parser('scan', help='Refresh file inventory')
     nightly = commands.add_parser('run', help='Scan and run pending classifiers')
     for command in (scan_parser, nightly):
@@ -41,7 +53,7 @@ def parser():
     nightly.add_argument('--seconds', type=positive_seconds, default=3600)
     nightly.add_argument('--attempt-timeout', type=positive_seconds, default=180)
     nightly.add_argument('--batch-size', type=int, default=5)
-    nightly.add_argument('--llm', help='LLM profile from the JSON config')
+    nightly.add_argument('--llm', help='Enabled provider profile from the catalogue')
     nightly.add_argument('--model', help='Override the selected profile model for this run')
     nightly.add_argument('--no-scan', action='store_true')
     nightly.add_argument('--reclassify', action='store_true', help='Rerun initial tagging for completed files in the selected groups')
@@ -106,40 +118,52 @@ def run_tests(folder, live_config=None, profile_name=None):
     return result.returncode
 
 
-def dispatch(db, args, config_path, config, folder):
-    if args.command == 'configure':
-        image_sizes(config)
-        configure(db, config_path, config)
-        return {'configured': str(config_path)}
+def dispatch(db, args, config_path, config, folder, assets=None):
+    work_folder = assets or folder
+    if args.command in ('configure', 'import-config'):
+        snapshot_path = (args.snapshot or config_path).resolve()
+        snapshot = read_config(snapshot_path)
+        if args.apply:
+            with processing_lock(work_folder):
+                result = import_snapshot(db, snapshot_path, snapshot)
+        else:
+            result = preview_import(db, snapshot_path, snapshot)
+        if args.command == 'configure':
+            result['notice'] = 'configure is deprecated. Use import-config PATH --preview or --apply.'
+        return result
+    if args.command == 'export-config':
+        return export_to(db, args.output)
+    if args.command == 'previews':
+        return run_command(db, config, work_folder, 'previews',
+                           {'groups': groups(db, args.group), 'retry_failed': args.retry_failed,
+                            'clean_orphans': args.clean_orphans})
     if args.command == 'scan':
         images = image_sizes(effective_config(db, config))
-        configure(db, config_path, config, if_unconfigured=True)
-        return {'file_observations': scan(db, groups(db, args.group), output_dir=folder,
-                                          thumbnail_size=images.thumbnail)}
+        with processing_lock(work_folder):
+            return {'file_observations': scan(db, groups(db, args.group), output_dir=work_folder, sizes=images,
+                                              exclude_output_dir=folder)}
     if args.command == 'run':
         if args.batch_size < 1:
             raise ValueError('Batch size must be positive')
-        llm = llm_settings(config, args.llm, args.model)
         images = image_sizes(effective_config(db, config))
-        configure(db, config_path, config, if_unconfigured=True)
-        route = None
-        if db.execute('SELECT 1 FROM llm_provider LIMIT 1').fetchone():
-            override = None
-            if args.llm or args.model:
-                from .desktop import seed_providers
-                seed_providers(db, config)
-                name = args.llm or config.get('llm',{}).get('default','qwen3.5:9b')
-                row = db.execute('SELECT provider_id FROM llm_provider WHERE name=?',(name,)).fetchone()
-                override = row[0] if row else None
-            route = router(db,config,override,model=args.model)
+        override = None
+        if args.llm:
+            row = db.execute('SELECT provider_id FROM llm_provider WHERE name=? AND enabled',(args.llm,)).fetchone()
+            if row is None:
+                raise ValueError(f'Unknown or disabled provider: {args.llm}')
+            override = row[0]
+        elif args.model:
+            override = router(db, {}).default
+        route = router(db, {}, override, model=args.model)
         return run(db, groups(db, args.group), args.seconds, args.attempt_timeout,
-                   args.batch_size, scan_first=not args.no_scan, output_dir=folder, llm=llm,
-                   reclassify=args.reclassify, images=images, route=route)
+                   args.batch_size, scan_first=not args.no_scan, output_dir=work_folder,
+                   reclassify=args.reclassify, images=images, route=route, exclude_output_dir=folder)
     if args.command == 'job':
         row = db.execute('SELECT * FROM saved_job WHERE saved_job_id=? AND enabled',(args.id,)).fetchone()
         if row is None:
             raise ValueError('Saved job is missing or disabled')
-        return run_command(db,config,folder,row['command_name'],json.loads(row['parameters_json']))
+        return run_command(db,config,work_folder,row['command_name'],json.loads(row['parameters_json']),
+                           exclude_output_dir=folder)
     if args.command == 'tag':
         edit_tag(db, args.action, args.path, args.name)
         return {'action': args.action, 'path': args.path, 'tag': args.name}
@@ -161,8 +185,10 @@ def main():
     cli = parser()
     args = cli.parse_args()
     try:
-        config_path = (getattr(args, 'snapshot', None) or args.config).absolute()
-        config = read_config(config_path)
+        config_path = args.config.absolute()
+        if args.command == 'configure' and args.snapshot and args.config == DEFAULT_CONFIG:
+            config_path = args.snapshot.absolute()
+        config = read_config(config_path) if config_path.is_file() else {}
         folder = output_folder(config_path, config)
         if args.command == 'test':
             if args.llm and not args.live_ollama:
@@ -172,10 +198,24 @@ def main():
         log_path = output_path(folder, 'filecat.log')
         if db_path == log_path:
             raise ValueError('SQLite database and log paths must differ')
+        if args.command in ('import-config', 'configure') and not args.apply:
+            if db_path.is_file():
+                with closing(sqlite3.connect(db_path.as_uri()+'?mode=ro', uri=True)) as db:
+                    db.row_factory = sqlite3.Row
+                    result = dispatch(db, args, config_path, config, folder)
+            else:
+                with closing(connect(':memory:')) as db:
+                    result = dispatch(db, args, config_path, config, folder)
+            print(json.dumps(result, indent=2))
+            return 0
         db_path.parent.mkdir(parents=True, exist_ok=True)
         configure_logging(log_path, console=True)
         with closing(connect(db_path)) as db:
-            result = dispatch(db, args, config_path, config, folder)
+            if args.command not in ('import-config', 'configure'):
+                initialize_configuration(db, config_path, config)
+            assets = catalog_assets_folder(folder, db_path) if args.command in (
+                'run', 'scan', 'job', 'previews', 'import-config', 'configure') else None
+            result = dispatch(db, args, config_path, config, folder, assets)
         print(json.dumps(cli_times(result), indent=2))
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, SchemaError, ValidationError) as exc:
         cli.exit(1, f'filecat: {exc}\n')

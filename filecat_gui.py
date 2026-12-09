@@ -5,9 +5,9 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from filecat.catalog import SCHEMA_VERSION, configure, connect
-from filecat.desktop import seed_providers
-from filecat.locations import DEFAULT_CONFIG, output_folder, output_path, read_config
+from filecat.catalog import SCHEMA_VERSION, connect
+from filecat.configuration import initialize_configuration
+from filecat.locations import DEFAULT_CONFIG, catalog_assets_folder, output_folder, output_path, read_config
 from filecat.time_display import configure_logging
 from ui.context import Context
 from ui.main_window import MainWindow
@@ -22,7 +22,7 @@ def main(argv=None):
     app = QApplication.instance() or QApplication([])
     try:
         config_path = args.config.resolve()
-        config = read_config(config_path)
+        config = read_config(config_path) if config_path.is_file() else {}
         folder = output_folder(config_path,config)
         path = output_path(folder,args.db)
         log = output_path(folder,'filecat.log')
@@ -37,9 +37,8 @@ def main(argv=None):
                     f'Upgrade {path.name} from schema {version} to {SCHEMA_VERSION}?') != QMessageBox.StandardButton.Yes:
                 return 1
         with closing(connect(path)) as db:
-            configure(db,config_path,config,if_unconfigured=True)
-            seed_providers(db,config)
-        context = Context(path,config,folder,Commands(),config_path)
+            initialize_configuration(db,config_path,config)
+        context = Context(path,{},folder,Commands(),config_path,catalog_assets_folder(folder,path))
         window = MainWindow(context)
         window.show()
         return app.exec()

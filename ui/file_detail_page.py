@@ -2,20 +2,21 @@ import json
 from pathlib import Path
 from time import monotonic
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QInputDialog, QLabel, QPlainTextEdit, QProgressBar, QScrollArea, QSplitter,
                                QToolBox, QVBoxLayout, QWidget)
 
 from filecat.__main__ import edit_tag
 from filecat.desktop import settings
-from filecat.images import resized_image
+from filecat.images import image_sizes
 from filecat.time_display import display_time, modified_time
 from .widgets import Page, actions, open_path, show_json
+from .workers import PreviewLoader
 
 
 def choose_provider(parent, context):
-    rows = context.query('SELECT provider_id,name,profile_json FROM llm_provider ORDER BY name')
+    rows = context.query('SELECT provider_id,name,profile_json FROM llm_provider WHERE enabled ORDER BY name')
     choices = {f"{r['name']} ({'local' if json.loads(r['profile_json'])['backend']=='ollama' else 'cloud'})":
                r['provider_id'] for r in rows}
     if choices:
@@ -40,12 +41,18 @@ class FileDetail(Page):
         self.rerun_warning = ''
         self.rerun_buttons = []
         self.rerun_file_present = False
+        self.preview_request = 0
+        self.preview_pool = QThreadPool(self)
+        self.preview_pool.setMaxThreadCount(2)
         actions(self.layout, Back=self.back.emit, Previous=lambda: self.step.emit(-1),
                 Next=lambda: self.step.emit(1), Open_Original=lambda: open_path(self.path),
                 Open_Containing_Folder=lambda: open_path(self.path, True))
-        file_actions = actions(self.layout, Rerun_All_Classifiers=self.rerun_all)
+        file_actions = actions(self.layout, Rerun_All_Classifiers=self.rerun_all,
+                               Retry_image_preview=self.retry_preview)
         self.rerun_all_button = file_actions['Rerun_All_Classifiers']
         self.rerun_all_button.setEnabled(False)
+        self.retry_preview_button = file_actions['Retry_image_preview']
+        self.retry_preview_button.hide()
         self.rerun_all_button.setToolTip('Rerun tags, description and other eligible classifiers for this file.')
         self.rerun_status = QLabel(wordWrap=True)
         self.rerun_status.setTextFormat(Qt.TextFormat.PlainText)
@@ -102,6 +109,11 @@ class FileDetail(Page):
         if self.rerun_file_present:
             self.rerun(None, 'all classifiers for this file')
 
+    def retry_preview(self):
+        if self.file_id is not None:
+            self.task(self.context.operation('previews', {'file': self.file_id, 'retry_failed': True}),
+                      label='Retry image preview')
+
     def rerun(self, classifier, name, explicit=False):
         if self.file_id is None or self.context.commands.worker:
             return
@@ -135,6 +147,7 @@ class FileDetail(Page):
 
     def rerun_busy(self, active):
         self.rerun_all_button.setEnabled(self.rerun_file_present and not active)
+        self.retry_preview_button.setEnabled(not active)
         for button in self.rerun_buttons:
             button.setDisabled(active)
         if not active and self.rerun_started is not None:
@@ -182,7 +195,9 @@ class FileDetail(Page):
         if self.file_id is None:
             return
         rows = self.context.query('''SELECT file_id,path,file_type,size_bytes,is_present,modified_at,
-                                     file_revision,llm_tags_done,
+                                     file_revision,llm_tags_done,llm_preview_path,llm_preview_revision,
+                                     llm_preview_width,llm_preview_height,preview_error,preview_error_revision,
+                                     CASE WHEN thumbnail_revision=file_revision THEN thumbnail END AS thumbnail,
                                      (SELECT count(*) FROM pending_classifier p WHERE p.file_id=f.file_id) AS pending
                                      FROM file f WHERE file_id=?''', (self.file_id,))
         if not rows:
@@ -190,12 +205,18 @@ class FileDetail(Page):
         row = rows[0]
         self.rerun_file_present = bool(row['is_present'])
         self.rerun_all_button.setEnabled(self.rerun_file_present and self.context.commands.worker is None)
+        self.retry_preview_button.setVisible(self.rerun_file_present and row['file_type']=='image')
         previous = self.panels.currentWidget()
         selected_classifier = previous.property('classifier_id') if previous and self.path == row['path'] else None
         self.path = row['path']
         meta = dict(row, modified_at=modified_time(row['modified_at']).strftime('%Y-%m-%d %H:%M:%S %Z'))
         tags_done = meta.pop('llm_tags_done')
         pending = meta.pop('pending')
+        for key in ('llm_preview_path','llm_preview_revision','llm_preview_width','llm_preview_height',
+                    'thumbnail','preview_error','preview_error_revision'):
+            meta.pop(key)
+        if row['preview_error_revision'] == row['file_revision']:
+            meta['preview_issue'] = row['preview_error']
         meta['initial_tags'] = 'Complete' if tags_done == 'Y' else 'Pending'
         meta['pending_classifiers'] = pending
         self.meta.setText('\n'.join(f'{k.replace("_"," ").title()}  {v}' for k,v in meta.items()))
@@ -257,28 +278,43 @@ class FileDetail(Page):
                 self.panels.setCurrentWidget(panel)
 
     def load_preview(self, row):
+        self.preview_request += 1
+        self.preview_pool.clear()
         placeholder = QLabel('Original missing or preview unavailable.', alignment=Qt.AlignmentFlag.AlignCenter)
+        if row['file_type'] == 'image':
+            pixmap = QPixmap()
+            if row['thumbnail'] and row['is_present'] and pixmap.loadFromData(row['thumbnail'], 'PNG'):
+                placeholder.setPixmap(pixmap.scaled(240, 240, Qt.AspectRatioMode.KeepAspectRatio))
+            self.preview.setWidget(placeholder)
+            if row['is_present'] and row['llm_preview_path']:
+                with self.context.open() as db:
+                    bounds = image_sizes(settings(db).get('image_sizes', {})).initial
+                worker = PreviewLoader(self.preview_request, row, self.context.work_folder, bounds)
+                worker.signals.loaded.connect(self.apply_preview, Qt.ConnectionType.QueuedConnection)
+                self.preview_pool.start(worker)
+            return
         try:
             path = Path(self.path)
             if not row['is_present'] or not path.is_file():
                 self.preview.setWidget(placeholder)
                 return
-            if row['file_type'] == 'image':
-                pixmap = QPixmap()
-                if pixmap.loadFromData(resized_image(path, (540, 600))):
-                    placeholder.setPixmap(pixmap)
-            else:
-                with self.context.open() as db:
-                    limit = settings(db).get('preview_chars', 8000)
-                with path.open('rb') as source:
-                    data = source.read(limit*4+1)
-                if b'\0' not in data:
-                    text = data.decode('utf-8', errors='replace')
-                    widget = QPlainTextEdit(text[:limit] + ('\n\n[Preview truncated]' if len(text)>limit else ''))
-                    widget.setReadOnly(True)
-                    self.preview.setWidget(widget)
-                    return
+            with self.context.open() as db:
+                limit = settings(db).get('preview_chars', 8000)
+            with path.open('rb') as source:
+                data = source.read(limit*4+1)
+            if b'\0' not in data:
+                text = data.decode('utf-8', errors='replace')
+                widget = QPlainTextEdit(text[:limit] + ('\n\n[Preview truncated]' if len(text)>limit else ''))
+                widget.setReadOnly(True)
+                self.preview.setWidget(widget)
+                return
         except (OSError, ValueError):
             pass
         self.preview.setWidget(placeholder)
+
+    def apply_preview(self, request, image):
+        if request == self.preview_request and not image.isNull():
+            label = self.preview.widget()
+            if isinstance(label, QLabel):
+                label.setPixmap(QPixmap.fromImage(image))
 

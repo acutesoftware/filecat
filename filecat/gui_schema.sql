@@ -1,6 +1,7 @@
 CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS llm_provider (
-    provider_id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, profile_json TEXT NOT NULL
+    provider_id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, profile_json TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1))
 );
 CREATE TABLE IF NOT EXISTS folder_group_route (
     group_id INTEGER PRIMARY KEY REFERENCES folder_group,
